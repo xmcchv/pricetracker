@@ -2,7 +2,7 @@
   "expo": {
     "name": "价格跟踪",
     "slug": "price-tracker",
-    "version": "1.1.0",
+    "version": "1.1.1",
     "orientation": "portrait",
     "scheme": "pricetracker",
     "userInterfaceStyle": "light",
@@ -21,7 +21,7 @@
     },
     "android": {
       "package": "com.xmcchv.pricetracker",
-      "versionCode": 2,
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#1B2A4A"
       },

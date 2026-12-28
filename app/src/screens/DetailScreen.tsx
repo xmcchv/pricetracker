@@ -332,6 +332,9 @@ export default function DetailScreen({
             <Text style={styles.actionBtnText}>手动录入价格</Text>
           </TouchableOpacity>
         </View>
+        {(item.source_type === 'jd' || item.source_type === 'taobao') && (
+          <Text style={styles.manualOnlyHint}>仅手动刷新：不会在后台定时或自动抓取，只有点击「立即抓取现价」才会请求</Text>
+        )}
         <TouchableOpacity style={styles.linkRow} onPress={() => { setBatchMode(true); setEntryOpen(true); }}>
           <Text style={styles.linkText}>批量导入历史价格（适合闲鱼成交价/门店牌价补录）→</Text>
         </TouchableOpacity>
@@ -522,6 +525,7 @@ const styles = StyleSheet.create({
   actionBtnPrimaryText: { color: '#fff', fontWeight: '700', fontSize: 14 },
   actionBtnOutline: { flex: 1, paddingVertical: 12, borderRadius: 12, alignItems: 'center', marginTop: 8, backgroundColor: '#fff', borderWidth: 1, borderColor: theme.primary },
   actionBtnText: { color: theme.primary, fontWeight: '700', fontSize: 14 },
+  manualOnlyHint: { fontSize: 11, color: theme.subtext, marginTop: 2, marginBottom: 4, lineHeight: 16 },
   linkRow: { alignSelf: 'flex-start', marginBottom: 12, paddingVertical: 4 },
   linkText: { fontSize: 12, color: theme.primary, fontWeight: '600' },
   dirBtn: { flex: 1, paddingVertical: 9, borderRadius: 8, backgroundColor: '#F1F3F8', alignItems: 'center' },

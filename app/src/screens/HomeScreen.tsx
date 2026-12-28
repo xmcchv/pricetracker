@@ -71,7 +71,11 @@ export default function HomeScreen() {
     try {
       const r = await api.refreshAll();
       await load();
-      showToast(`实时抓取完成：${r.ok_count}/${r.total} 项价格更新成功`);
+      showToast(
+        r.total > 0
+          ? `实时抓取完成：${r.ok_count}/${r.total} 项更新成功（京东/淘宝需进详情页手动刷新）`
+          : '列表已刷新（京东/淘宝仅支持进详情页手动点击抓取）'
+      );
     } catch (e: any) {
       showToast(e.message || '抓取失败');
     } finally {

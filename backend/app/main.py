@@ -70,7 +70,8 @@ async def refresh_all_real() -> list[dict[str, Any]]:
         for it in db.list_items()
         if it["enabled"]
         and (
-            it["source_type"] in ("jd", "taobao", "gold_spot", "gold_quote", "url")
+            # 京东/淘宝仅手动单条刷新，不参与定时与批量抓取
+            it["source_type"] in ("gold_spot", "gold_quote", "url")
             or (it["source_type"] == "xianyu" and (it.get("params") or {}).get("xianyu_api_url"))
         )
     ]

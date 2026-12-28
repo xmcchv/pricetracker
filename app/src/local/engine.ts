@@ -496,13 +496,12 @@ async function poolMap<T, R>(list: T[], size: number, fn: (x: T) => Promise<R>):
   return out;
 }
 
-function refreshableItems(): Item[] {
+// 批量/自动刷新仅包含低风控行情源；京东/淘宝严格仅允许详情页手动点击刷新（doRefreshItem）
+function batchRefreshableItems(): Item[] {
   return mustState().items.filter(
     (it) =>
       it.enabled &&
-      (it.source_type === 'jd' ||
-        it.source_type === 'taobao' ||
-        it.source_type === 'gold_spot' ||
+      (it.source_type === 'gold_spot' ||
         it.source_type === 'gold_quote' ||
         it.source_type === 'url' ||
         (it.source_type === 'xianyu' && it.params?.xianyu_api_url))
@@ -510,7 +509,7 @@ function refreshableItems(): Item[] {
 }
 
 async function doRefreshAll() {
-  const items = refreshableItems();
+  const items = batchRefreshableItems();
   const results = await poolMap(items, 4, (it) => doRefreshItem(it.id));
   mustState().meta.lastAutoRefresh = Date.now();
   markDirty();
