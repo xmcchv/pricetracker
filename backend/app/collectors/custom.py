@@ -48,9 +48,11 @@ def register(collector: Any) -> None:
 
 from .gold import GoldSpotCollector  # noqa: E402
 from .jd import JDCollector  # noqa: E402
+from .taobao import TaobaoCollector  # noqa: E402
 
 register(GoldSpotCollector())
 register(JDCollector())
+register(TaobaoCollector())
 register(ManualCollector())
 register(UrlRegexCollector())
 

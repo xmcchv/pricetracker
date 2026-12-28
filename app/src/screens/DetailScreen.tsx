@@ -80,7 +80,7 @@ export default function DetailScreen({
     setBusy(true);
     try {
       const r = await api.refreshOne(id);
-      if (r.ok) showToast(`抓取成功：当前价 ${r.price}`);
+      if (r.ok) showToast(r.toast || `抓取成功：当前价 ¥${r.price}`);
       else showToast(r.message || r.error || '抓取失败');
       await load();
     } catch (e: any) {

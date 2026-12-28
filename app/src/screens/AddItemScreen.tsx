@@ -13,6 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { api } from '../api';
 import { theme } from '../theme';
 import { useStore } from '../store';
+import { detectEcommercePlatform } from '../local/collectors';
 
 // 已验证支持真实每日挂牌价自动采集的品牌与银行金条
 const REAL_JEWELRY_SOURCES: Record<string, { section: string; slug: string }> = {
@@ -61,9 +62,16 @@ export default function AddItemScreen({ editId, addTo }: Props) {
   // 通用/子项字段
   const [itemName, setItemName] = useState('');
   const [unit, setUnit] = useState('元/台');
-  const [sourceType, setSourceType] = useState<'manual' | 'jd' | 'xianyu' | 'url' | 'gold_spot'>('manual');
+  const [sourceType, setSourceType] = useState<'manual' | 'jd' | 'taobao' | 'xianyu' | 'url' | 'gold_spot'>('manual');
   const [sourceRef, setSourceRef] = useState('');
   const [initialPrice, setInitialPrice] = useState('');
+  const [taobaoMeta, setTaobaoMeta] = useState<{
+    itemId: string;
+    sharePrice?: number;
+    shareUrl?: string;
+  } | null>(null);
+  // 记录 initialPrice 是否来自刚识别出的真实报价（用户手动改价则恢复为手动录入来源）
+  const [resolvedInitial, setResolvedInitial] = useState<{ note: string } | null>(null);
   const [usedInitPrice, setUsedInitPrice] = useState('');
   const [targetPrice, setTargetPrice] = useState('');
   const [note, setNote] = useState('');
@@ -102,6 +110,15 @@ export default function AddItemScreen({ editId, addTo }: Props) {
         setCondition(it.params?.condition || '95新');
         setXianyuApi(it.params?.xianyu_api_url || '');
         setGoldManualMode(it.source_type === 'manual' && (it.category === 'gold_bar' || it.category === 'gold_jewelry'));
+        setTaobaoMeta(
+          it.source_type === 'taobao'
+            ? {
+                itemId: String(it.params?.taobao_item_id || ''),
+                sharePrice: it.params?.share_price ? Number(it.params.share_price) : undefined,
+                shareUrl: it.params?.share_url,
+              }
+            : null
+        );
         setProductKind(it.category === 'other' ? 'general' : 'phone');
       })
       .finally(() => setLoadingEdit(false));
@@ -142,25 +159,111 @@ export default function AddItemScreen({ editId, addTo }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addTo, condition, brand, goldManualMode, baseGold, barBankIdx]);
 
-  const handleResolveJd = async (ref?: string, cb?: (price: number, title: string, sku: string) => void) => {
-    const input = (ref ?? sourceRef).trim();
-    if (!input) return setMessage('请先输入京东商品链接或 SKU');
+  const handleResolvePlatform = async () => {
+    const input = sourceRef.trim();
+    if (!input) return setMessage('请先粘贴商品链接或整段分享文案');
     setResolving(true);
     setMessage(null);
     try {
-      const r = await api.resolveJd(input);
-      if (cb) cb(r.price, r.title, r.sku);
-      else {
-        setInitialPrice(String(r.price));
+      // 自动识别文案所属平台，即使页签选错也会自动纠正
+      const detected = detectEcommercePlatform(input);
+      const platform: 'jd' | 'taobao' = detected || (sourceType === 'taobao' ? 'taobao' : 'jd');
+      if (platform !== sourceType) setSourceType(platform);
+
+      if (platform === 'jd') {
+        const r = await api.resolveJd(input);
+        const nextName = (r.title || '').trim();
         setSourceRef(r.sku);
-        if (productKind === 'general' || addTo?.role === 'default') setItemName(r.title);
+        setInitialPrice(String(r.price));
+        setResolvedInitial({ note: `京东实时报价（链接识别，SKU:${r.sku}）` });
+        setTaobaoMeta(null);
+        if (!editId && !addTo) {
+          setProductName((prev) => (prev.trim() ? prev : nextName.slice(0, 40)));
+        } else {
+          setItemName((prev) => (prev.trim() && !addTo ? prev : nextName));
+        }
+        setMessage(`京东识别成功：当前实时报价 ¥${r.price}（SKU ${r.sku}）`);
+      } else {
+        const r = await api.resolveTaobao(input);
+        setSourceRef(r.sourceRef || `https://item.taobao.com/item.htm?id=${r.itemId}`);
+        setTaobaoMeta({
+          itemId: r.itemId,
+          sharePrice: r.priceKind === 'share' && r.price ? r.price : undefined,
+          shareUrl: r.shareUrl,
+        });
+        if (r.price != null && r.price > 0) {
+          setInitialPrice(String(r.price));
+          setResolvedInitial({ note: r.note || '淘宝分享链接附带标价' });
+        }
+        const nextName = (r.title || '').trim();
+        if (!editId && !addTo) {
+          setProductName((prev) => (prev.trim() ? prev : nextName.slice(0, 50)));
+        } else {
+          setItemName((prev) => (prev.trim() && !addTo ? prev : nextName));
+        }
+        setMessage(
+          r.priceKind === 'share'
+            ? `淘宝链接识别成功：¥${r.price}（分享链接附带标价，非实时接口价；实际到手价不同可直接改下方价格）`
+            : r.priceKind === 'live'
+              ? `淘宝识别成功：详情页实时报价 ¥${r.price}`
+              : `淘宝商品已识别（ID ${r.itemId}），平台未开放免登录实时价，请手动填写当前价格`
+        );
       }
-      setMessage(`京东解析成功：当前价 ¥${r.price}`);
     } catch (e: any) {
-      setMessage(e.message || '解析失败（部分商品存在打码，可改用手动维护价格）');
+      setMessage(e.message || '链接解析失败');
     } finally {
       setResolving(false);
     }
+  };
+
+  const renderPriceInput = (label: string, placeholder?: string) => (
+    <Field label={label}>
+      <TextInput
+        value={initialPrice}
+        onChangeText={(v) => {
+          setInitialPrice(v);
+          setResolvedInitial(null);
+        }}
+        keyboardType="numeric"
+        placeholder={placeholder || '如 7999'}
+        style={styles.input}
+      />
+    </Field>
+  );
+
+  const renderPlatformLinkField = () => (
+    <Field label={sourceType === 'taobao' ? '淘宝链接 / 短链 / 整段分享文案' : '京东链接 / 短链 / 整段分享文案（自动识别平台）'}>
+      <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+        <TextInput
+          value={sourceRef}
+          onChangeText={setSourceRef}
+          autoCapitalize="none"
+          multiline
+          numberOfLines={2}
+          placeholder={
+            sourceType === 'taobao'
+              ? '直接粘贴淘宝分享文案（含 e.tb.cn 短链）或 item.taobao.com 链接'
+              : '直接粘贴京东分享文案（含 3.cn 短链）、链接或 SKU'
+          }
+          style={[styles.input, { flex: 1, minHeight: 48 }]}
+        />
+        <TouchableOpacity style={styles.smallBtn} onPress={handleResolvePlatform} disabled={resolving}>
+          <Text style={styles.smallBtnText}>{resolving ? '识别中' : '识别'}</Text>
+        </TouchableOpacity>
+      </View>
+    </Field>
+  );
+
+  const taobaoParams = (): Record<string, any> => {
+    if (sourceType !== 'taobao') return {};
+    const refTrim = sourceRef.trim();
+    const idFromRef = /[?&]id=(\d{6,20})/.exec(refTrim)?.[1] || (/^\d{6,20}$/.test(refTrim) ? refTrim : '');
+    const itemId = taobaoMeta?.itemId || idFromRef;
+    return {
+      ...(itemId ? { taobao_item_id: itemId } : {}),
+      ...(taobaoMeta?.sharePrice ? { share_price: taobaoMeta.sharePrice } : {}),
+      ...(taobaoMeta?.shareUrl ? { share_url: taobaoMeta.shareUrl } : {}),
+    };
   };
 
   const handleSave = async () => {
@@ -192,13 +295,16 @@ export default function AddItemScreen({ editId, addTo }: Props) {
           ...(body.category === 'phone_used' ? { condition } : {}),
           ...(sourceType === 'url' ? { pattern } : {}),
           ...(sourceType === 'xianyu' && xianyuApi.trim() ? { xianyu_api_url: xianyuApi.trim() } : {}),
+          ...taobaoParams(),
         };
         if (goldManualMode && (body.category === 'gold_bar' || body.category === 'gold_jewelry')) {
           body.source_type = 'manual';
           body.params.manual_price = parseFloat(initialPrice) || orig.stats.current || 0;
         }
         await api.updateItem(editId, body);
-        if (initialPrice.trim() && parseFloat(initialPrice) > 0) {
+        if (sourceType === 'jd' || sourceType === 'taobao') {
+          await api.refreshOne(editId);
+        } else if (initialPrice.trim() && parseFloat(initialPrice) > 0) {
           await api.addPrice(editId, { price: parseFloat(initialPrice), note: '编辑时补充录入' });
         }
         bumpDataVersion();
@@ -273,6 +379,10 @@ export default function AddItemScreen({ editId, addTo }: Props) {
             params.pattern = pattern;
           }
         }
+        Object.assign(params, st === 'taobao' ? taobaoParams() : {});
+        if (st === 'taobao' && !params.taobao_item_id) {
+          throw new Error('请先点击「识别」解析淘宝链接，确认商品 ID 后再保存');
+        }
 
         const body: Record<string, any> = {
           product_id: addTo.productId,
@@ -290,6 +400,8 @@ export default function AddItemScreen({ editId, addTo }: Props) {
               : initialPrice.trim() && parseFloat(initialPrice) > 0
                 ? parseFloat(initialPrice)
                 : undefined,
+          initial_source: st !== 'manual' && resolvedInitial ? 'real' : undefined,
+          initial_note: resolvedInitial?.note,
         };
         await api.createItem(body);
         bumpDataVersion();
@@ -302,17 +414,29 @@ export default function AddItemScreen({ editId, addTo }: Props) {
       const items: any[] = [];
       if (productKind === 'phone') {
         const manualNew = sourceType === 'manual';
+        const newSt = manualNew ? 'manual' : sourceType === 'taobao' ? 'taobao' : 'jd';
         const newPrice = parseFloat(initialPrice);
         if (manualNew && !(newPrice > 0)) throw new Error('请填写全新当前价格（手动维护模式必填）');
+        if (newSt === 'jd' && !sourceRef.trim()) throw new Error('请填写京东链接/SKU，或选择手动维护');
+        const newParams: Record<string, any> = manualNew
+          ? { manual_price: newPrice }
+          : newSt === 'jd'
+            ? { auto_title: false }
+            : { ...taobaoParams(), auto_title: false };
+        if (newSt === 'taobao' && !newParams.taobao_item_id) {
+          throw new Error('请先点击「识别」解析淘宝链接，确认商品 ID 后再保存');
+        }
         items.push({
           name: `${productName.trim()} 全新价`,
           category: 'phone_new',
           unit: '元/台',
-          source_type: manualNew ? 'manual' : 'jd',
+          source_type: newSt,
           source_ref: manualNew ? '' : sourceRef.trim(),
           role: 'new',
-          params: manualNew ? { manual_price: newPrice } : { auto_title: false },
+          params: newParams,
           initial_price: newPrice > 0 ? newPrice : undefined,
+          initial_source: !manualNew && resolvedInitial ? 'real' : undefined,
+          initial_note: !manualNew && resolvedInitial ? resolvedInitial.note : undefined,
           target_price: targetPrice.trim() ? parseFloat(targetPrice) : null,
         });
         if (includeUsed) {
@@ -336,16 +460,25 @@ export default function AddItemScreen({ editId, addTo }: Props) {
           if (ip > 0) params.manual_price = ip;
         } else if (sourceType === 'url') {
           params.pattern = pattern;
+        } else {
+          Object.assign(params, sourceType === 'taobao' ? taobaoParams() : {});
         }
+        if (sourceType === 'taobao' && !params.taobao_item_id) {
+          throw new Error('请先点击「识别」解析淘宝链接，确认商品 ID 后再保存');
+        }
+        const stFinal =
+          sourceType === 'url' ? 'url' : sourceType === 'jd' ? 'jd' : sourceType === 'taobao' ? 'taobao' : 'manual';
         items.push({
           name: itemName.trim(),
           category: 'other',
           unit: unit.trim() || '元/件',
-          source_type: sourceType === 'url' ? 'url' : sourceType === 'jd' ? 'jd' : 'manual',
+          source_type: stFinal,
           source_ref: sourceRef.trim(),
           role: 'default',
           params,
           initial_price: ip > 0 ? ip : undefined,
+          initial_source: stFinal !== 'manual' && resolvedInitial ? 'real' : undefined,
+          initial_note: resolvedInitial?.note,
           target_price: targetPrice.trim() ? parseFloat(targetPrice) : null,
         });
       }
@@ -389,25 +522,15 @@ export default function AddItemScreen({ editId, addTo }: Props) {
                   <View style={styles.chipRow}>
                     {[
                       { k: 'manual', l: '手动维护（推荐）' },
-                      { k: 'jd', l: '京东链接抓取' },
+                      { k: 'jd', l: '京东链接' },
+                      { k: 'taobao', l: '淘宝链接' },
                     ].map((o) => (
                       <OptChip key={o.k} active={sourceType === o.k} label={o.l} onPress={() => setSourceType(o.k as any)} />
                     ))}
                   </View>
                 </Field>
-                {sourceType === 'jd' && (
-                  <Field label="京东链接或 SKU">
-                    <View style={{ flexDirection: 'row', gap: 8 }}>
-                      <TextInput value={sourceRef} onChangeText={setSourceRef} autoCapitalize="none" placeholder="https://item.jd.com/xxxx.html" style={[styles.input, { flex: 1 }]} />
-                      <TouchableOpacity style={styles.smallBtn} onPress={() => handleResolveJd()} disabled={resolving}>
-                        <Text style={styles.smallBtnText}>{resolving ? '解析中' : '识别'}</Text>
-                      </TouchableOpacity>
-                    </View>
-                  </Field>
-                )}
-                <Field label="当前全新到手价（元/台）">
-                  <TextInput value={initialPrice} onChangeText={setInitialPrice} keyboardType="numeric" placeholder="如 7999" style={styles.input} />
-                </Field>
+                {(sourceType === 'jd' || sourceType === 'taobao') && renderPlatformLinkField()}
+                {renderPriceInput('当前全新到手价（元/台）', '识别后自动填入，也可手动填写')}
               </>
             )}
 
@@ -496,9 +619,12 @@ export default function AddItemScreen({ editId, addTo }: Props) {
                 <Field label="计价方式">
                   <View style={styles.chipRow}>
                     <OptChip active={sourceType === 'manual'} label="手动记录" onPress={() => setSourceType('manual')} />
+                    <OptChip active={sourceType === 'jd'} label="京东链接" onPress={() => setSourceType('jd')} />
+                    <OptChip active={sourceType === 'taobao'} label="淘宝链接" onPress={() => setSourceType('taobao')} />
                     <OptChip active={sourceType === 'url'} label="网页抓取" onPress={() => setSourceType('url')} />
                   </View>
                 </Field>
+                {(sourceType === 'jd' || sourceType === 'taobao') && renderPlatformLinkField()}
                 {sourceType === 'url' && (
                   <>
                     <Field label="目标网页 URL">
@@ -613,26 +739,12 @@ export default function AddItemScreen({ editId, addTo }: Props) {
                     <Field label="全新价格来源">
                       <View style={styles.chipRow}>
                         <OptChip active={sourceType === 'manual'} label="手动维护电商价（推荐）" onPress={() => setSourceType('manual')} />
-                        <OptChip active={sourceType === 'jd'} label="京东链接自动抓取" onPress={() => setSourceType('jd')} />
+                        <OptChip active={sourceType === 'jd'} label="京东链接" onPress={() => setSourceType('jd')} />
+                        <OptChip active={sourceType === 'taobao'} label="淘宝链接" onPress={() => setSourceType('taobao')} />
                       </View>
                     </Field>
-                    {sourceType === 'jd' && (
-                      <Field label="京东商品链接或 SKU">
-                        <View style={{ flexDirection: 'row', gap: 8 }}>
-                          <TextInput value={sourceRef} onChangeText={setSourceRef} autoCapitalize="none" placeholder="https://item.jd.com/xxxx.html" style={[styles.input, { flex: 1 }]} />
-                          <TouchableOpacity
-                            style={styles.smallBtn}
-                            onPress={() => handleResolveJd(undefined, (p) => setInitialPrice(String(p)))}
-                            disabled={resolving}
-                          >
-                            <Text style={styles.smallBtnText}>{resolving ? '解析中' : '识别'}</Text>
-                          </TouchableOpacity>
-                        </View>
-                      </Field>
-                    )}
-                    <Field label="当前全新价格（元/台，手动模式必填）">
-                      <TextInput value={initialPrice} onChangeText={setInitialPrice} keyboardType="numeric" placeholder="如 8199" style={styles.input} />
-                    </Field>
+                    {(sourceType === 'jd' || sourceType === 'taobao') && renderPlatformLinkField()}
+                    {renderPriceInput('当前全新价格（元/台，手动模式必填）', '识别后自动填入，如 8199')}
                     <Field label="全新目标提醒价（可选，跌破时高亮）">
                       <TextInput value={targetPrice} onChangeText={setTargetPrice} keyboardType="numeric" placeholder="留空不设置" style={styles.input} />
                     </Field>
@@ -662,18 +774,20 @@ export default function AddItemScreen({ editId, addTo }: Props) {
                 </>
               ) : (
                 <>
-                  <Field label="来源方式">
-                    <View style={styles.chipRow}>
-                      <OptChip active={sourceType === 'manual'} label="手动维护" onPress={() => setSourceType('manual')} />
-                      <OptChip active={sourceType === 'jd'} label="京东抓取" onPress={() => setSourceType('jd')} />
-                      <OptChip active={sourceType === 'url'} label="网页正则" onPress={() => setSourceType('url')} />
-                    </View>
-                  </Field>
-                  {(sourceType === 'jd' || sourceType === 'url') && (
-                    <Field label={sourceType === 'jd' ? '京东链接或 SKU' : '网页 URL'}>
-                      <TextInput value={sourceRef} onChangeText={setSourceRef} autoCapitalize="none" style={styles.input} />
+                    <Field label="来源方式">
+                      <View style={styles.chipRow}>
+                        <OptChip active={sourceType === 'manual'} label="手动维护" onPress={() => setSourceType('manual')} />
+                        <OptChip active={sourceType === 'jd'} label="京东链接" onPress={() => setSourceType('jd')} />
+                        <OptChip active={sourceType === 'taobao'} label="淘宝链接" onPress={() => setSourceType('taobao')} />
+                        <OptChip active={sourceType === 'url'} label="网页正则" onPress={() => setSourceType('url')} />
+                      </View>
                     </Field>
-                  )}
+                    {(sourceType === 'jd' || sourceType === 'taobao') && renderPlatformLinkField()}
+                    {sourceType === 'url' && (
+                      <Field label="网页 URL">
+                        <TextInput value={sourceRef} onChangeText={setSourceRef} autoCapitalize="none" style={styles.input} />
+                      </Field>
+                    )}
                   {sourceType === 'url' && (
                     <Field label="价格正则表达式（第1个括号为价格）">
                       <TextInput value={pattern} onChangeText={setPattern} autoCapitalize="none" style={styles.input} />
@@ -700,16 +814,7 @@ export default function AddItemScreen({ editId, addTo }: Props) {
               <Field label="名称">
                 <TextInput value={itemName} onChangeText={setItemName} style={styles.input} />
               </Field>
-              {sourceType === 'jd' && (
-                <Field label="京东链接或 SKU">
-                  <View style={{ flexDirection: 'row', gap: 8 }}>
-                    <TextInput value={sourceRef} onChangeText={setSourceRef} autoCapitalize="none" style={[styles.input, { flex: 1 }]} />
-                    <TouchableOpacity style={styles.smallBtn} onPress={() => handleResolveJd()} disabled={resolving}>
-                      <Text style={styles.smallBtnText}>{resolving ? '解析中' : '识别价格'}</Text>
-                    </TouchableOpacity>
-                  </View>
-                </Field>
-              )}
+              {(sourceType === 'jd' || sourceType === 'taobao') && renderPlatformLinkField()}
               {(sourceType === 'xianyu') && (
                 <>
                   <Field label="成色">

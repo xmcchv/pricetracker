@@ -38,7 +38,9 @@ export function formatTimeOnly(ts: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function sourceLabel(source?: string, _itemSourceType?: string): string {
+export function sourceLabel(source?: string, itemSourceType?: string): string {
   if (source === 'manual') return '手动';
+  if (itemSourceType === 'jd') return '京东';
+  if (itemSourceType === 'taobao') return '淘宝';
   return '真实';
 }

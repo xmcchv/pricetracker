@@ -280,35 +280,175 @@ export async function fetchSinaGold(): Promise<Record<string, number>> {
   return out;
 }
 
-// ======================== 5. 京东移动页报价 ========================
+// ======================== 5. 分享文案清洗 / 京东 / 淘宝 ========================
+
+export interface FetchDetail {
+  finalUrl: string;
+  text: string;
+  status: number;
+}
+
+async function httpGetDetailed(
+  url: string,
+  headers: Record<string, string> = {},
+  timeoutMs = 20000
+): Promise<FetchDetail> {
+  const impl = customFetchImpl || (fetch as unknown as FetchImpl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await impl(url, { headers, redirect: 'follow', signal: controller.signal });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return { finalUrl: (res as any).url || url, text, status: res.status };
+  } catch (e: any) {
+    if (e?.name === 'AbortError') throw new Error('网络请求超时，请检查手机网络后重试');
+    throw new Error(e?.message || '网络请求失败');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 清洗整段平台分享文案：去掉 <br/>、HTML 标签、多余空白 */
+export function cleanShareText(input: string): string {
+  return decodeHtmlEntities((input || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' '))
+    .replace(/\r/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+/** 提取文本中的 http(s) URL，去掉末尾夹杂的标点/括号 */
+function extractUrls(cleaned: string): string[] {
+  const matches = cleaned.match(/https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/g) || [];
+  return matches.map((u) => u.replace(/[.,;:!?)\]}'"’”】]+$/, '')).filter(Boolean);
+}
+
+/** 提取分享文案「...」内的商品标题提示 */
+function extractBracketHint(cleaned: string): string {
+  const m = /「([^」]{2,90})」/.exec(cleaned);
+  return m ? m[1].trim() : '';
+}
+
+function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function paramFromUrl(u: string, key: string): string {
+  const m = new RegExp(`[?&]${key}=([^&#\\s]+)`).exec(u || '');
+  return m ? safeDecode(m[1]) : '';
+}
+
+function extractItemIdFromText(s: string): string {
+  const m = /[?&](?:id|itemId|item_id)=(\d{6,20})/.exec(s || '');
+  if (m) return m[1];
+  const m2 = /"(?:itemId|item_id|itemid)"\s*:\s*"?(\d{6,20})"?/.exec(s || '');
+  return m2 ? m2[1] : '';
+}
+
+/** 纯文本判断分享文案属于京东还是淘宝/天猫 */
+export function detectEcommercePlatform(input: string): 'taobao' | 'jd' | null {
+  const t = cleanShareText(input);
+  const joined = extractUrls(t).join(' ') + ' ' + t.slice(0, 50);
+  if (/taobao\.com|tmall\.com|tb\.cn/i.test(joined) || /【淘宝】|【天猫】/.test(t)) return 'taobao';
+  if (/jd\.com|3\.cn|jd\.cn|jd\.hk/i.test(joined) || /【京东】/.test(t)) return 'jd';
+  return null;
+}
 
 export function extractSku(text: string): string {
-  const t = (text || '').trim();
+  const t = cleanShareText(text);
   if (/^\d{6,20}$/.test(t)) return t;
   for (const pat of [
-    /item\.jd\.com\/(\d+)\.html/,
-    /item\.m\.jd\.com\/product\/(\d+)\.html/,
-    /[?&](?:sku|wareId|skuId)=(\d+)/,
-    /skuIds?=J?_(\d+)/,
+    /item(?:\.m)?\.jd\.com\/(?:product\/)?(\d{6,20})/,
+    /item\.m\.jd\.com\/ware\/view\.action[^#\s]*?[?&]wareId=(\d{6,20})/,
+    /item\.jd\.hk\/(\d{6,20})/,
+    /[?&](?:sku|wareId|skuId|ware_id)=(\d{6,20})(?:\D|$)/,
+    /skuIds?=J?_(\d{6,20})/,
   ]) {
     const m = pat.exec(t);
     if (m) return m[1];
   }
-  throw new Error('未能从输入中识别京东 SKU，请输入商品链接或纯数字 SKU');
+  throw new Error('未能直接识别京东 SKU，短链需联网解析');
+}
+
+function findSkuInHtml(html: string): string | null {
+  for (const p of [
+    /item\.jd\.com\/(\d{6,20})\.html/,
+    /item\.m\.jd\.com\/product\/(\d{6,20})\.html/,
+    /[?&](?:sku|wareId|skuId)=(\d{6,20})/,
+    /"(?:skuId|wareId|sku)"\s*:\s*"?(\d{6,20})"?/,
+    /(?:skuId|wareId)\s*=\s*["']?(\d{6,20})/,
+  ]) {
+    const m = p.exec(html);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/** 支持纯 SKU、商品链接、京东短链（3.cn 等）以及整段京东分享文案 */
+export async function resolveJdTarget(
+  input: string
+): Promise<{ sku: string; hintTitle: string; canonicalUrl: string }> {
+  const cleaned = cleanShareText(input);
+  const hintTitle = extractBracketHint(cleaned);
+  try {
+    const sku = extractSku(input);
+    return { sku, hintTitle, canonicalUrl: `https://item.jd.com/${sku}.html` };
+  } catch {
+    // 短链走联网解析
+  }
+
+  const urls = extractUrls(cleaned).filter((u) => /jd\.com|3\.cn|jd\.cn|jd\.hk/i.test(u));
+  if (!urls.length) throw new Error('未识别到京东链接，请粘贴京东链接/SKU 或完整京东分享文案');
+
+  // 3.cn 短链附带 ?jkl=@... 等参数时会被错误重定向到首页，优先使用纯路径短链
+  const bareShort = urls
+    .filter((u) => /https?:\/\/(?:www\.)?3\.cn\//i.test(u) || /https?:\/\/u\.jd\.com\//i.test(u))
+    .map((u) => {
+      const m = /^(https?:\/\/[^/\s]+\/[^?#\s]+)/.exec(u);
+      return m ? m[1] : u;
+    });
+  const tryList = Array.from(new Set([...bareShort, ...urls]));
+
+  let lastErr = '';
+  for (const u of tryList) {
+    try {
+      const r = await httpGetDetailed(u, { 'User-Agent': MOBILE_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' }, 20000);
+      let sku: string | null = null;
+      try {
+        sku = extractSku(r.finalUrl);
+      } catch {
+        sku = null;
+      }
+      if (!sku) sku = findSkuInHtml(r.text);
+      if (sku) return { sku, hintTitle, canonicalUrl: `https://item.jd.com/${sku}.html` };
+      lastErr = '短链跳转后未找到商品 SKU（链接可能已失效或跳转首页）';
+    } catch (e: any) {
+      lastErr = e?.message || '短链访问失败';
+    }
+  }
+  throw new Error(`京东短链解析失败：${lastErr}`);
 }
 
 export function parseMobilePage(text: string): { price: number | null; title: string; masked: boolean } {
   const tm = /<title>([\s\S]*?)<\/title>/.exec(text);
   let title = tm ? decodeHtmlEntities(tm[1]).trim() : '';
-  title = title.replace(/[-_ ]*京东.*$/, '').replace(/【[^】]*】/g, '').trim();
+  title = title
+    .replace(/[-_ ]*京东.*$/, '')
+    .replace(/【[^】]*】/g, '')
+    .replace(/(\.\.\.|…)+$/g, '')
+    .trim();
 
-  const masked = /"jdPrice"\s*:\s*"([^"]*\?[^"]*)"/.test(text);
+  const masked = /"jdPrice"\s*:\s*"[^"]*\?[^"]*"/.test(text);
   const cRe = /"jdPrice"\s*:\s*"(\d{2,7}\.\d{1,2})"/g;
   let cm: RegExpExecArray | null;
   let price: number | null = null;
   while ((cm = cRe.exec(text)) !== null) {
     const v = Number(cm[1]);
-    if (v >= 2.0) {
+    if (v >= 2.0 && v < 10000000) {
       price = v;
       break;
     }
@@ -316,18 +456,179 @@ export function parseMobilePage(text: string): { price: number | null; title: st
   return { price, title, masked };
 }
 
-export async function fetchJdPrice(sku: string): Promise<{ price: number; title: string }> {
+/**
+ * 抓取京东移动页价格。
+ * 京东会在「明文 jdPrice（如 8979.00）」与「打码 jdPrice（如 8??9）」之间随机轮换风控策略，
+ * 因此只接受干净的十进制数字价格并在遇到打码时有限重试（实测约 6 成单次命中率，6 次命中率 >99%）。
+ */
+export async function fetchJdPrice(sku: string, maxAttempts = 6): Promise<{ price: number; title: string }> {
   const url = `https://item.m.jd.com/product/${sku}.html`;
   let lastErr = '京东价格抓取失败';
-  for (let i = 0; i < 2; i++) {
-    const text = await httpGetText(url, { 'User-Agent': MOBILE_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' }, 15000);
-    const r = parseMobilePage(text);
-    if (r.price !== null) return { price: r.price, title: r.title || `京东商品 ${sku}` };
-    lastErr = r.masked
-      ? `京东当前对商品 ${sku} 返回打码价格（部分自营/补贴商品存在风控限制），请使用「录入价格」记录实际到手价。`
-      : `京东商品 ${sku} 未解析到价格，可能已下架或触发验证，可改用手动录入。`;
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      const text = await httpGetText(url, { 'User-Agent': MOBILE_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' }, 15000);
+      const r = parseMobilePage(text);
+      if (r.price !== null) return { price: r.price, title: r.title || `京东商品 ${sku}` };
+      lastErr = r.masked
+        ? `京东多次请求均返回打码价格（商品 ${sku} 当前风控限制），请点击「手动录入价格」记录实际到手价。`
+        : `京东商品 ${sku} 未解析到价格，可能已下架或触发验证，可改用手动录入。`;
+    } catch (e: any) {
+      lastErr = e?.message || lastErr;
+    }
+    if (i < maxAttempts - 1) await sleep(250 + i * 150);
   }
   throw new Error(lastErr);
+}
+
+// ======================== 5b. 淘宝 / 天猫链接解析 ========================
+
+/**
+ * 尝试从淘宝移动详情页 HTML 提取内嵌明文价格。
+ * 注意：淘宝对非登录请求通常只返回通用壳子页（<title>商品详情页</title>）或跳转登录，
+ * 返回 null 表示实时页面未提供明文价格。
+ */
+export async function fetchTaobaoLivePrice(
+  itemId: string
+): Promise<{ price: number; title: string; note: string } | null> {
+  const url = `https://h5.m.taobao.com/awp/core/detail.htm?id=${itemId}`;
+  const r = await httpGetDetailed(url, { 'User-Agent': MOBILE_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' }, 12000);
+  if (/login\.taobao\.com/.test(r.finalUrl)) return null;
+  const html = r.text;
+  for (const key of ['promotionPrice', 'reserve_price', 'priceText', 'price']) {
+    const m = new RegExp(`"${key}"\\s*:\\s*"(\\d+(?:\\.\\d{1,2})?)"`).exec(html);
+    if (m) {
+      const v = Number(m[1]);
+      if (Number.isFinite(v) && v >= 2 && v < 10000000) {
+        const tm = /<title>([^<]+)<\/title>/.exec(html);
+        const title = tm ? decodeHtmlEntities(tm[1]).replace(/[-_ ]*淘宝.*$/, '').trim() : '';
+        return { price: Math.round(v * 100) / 100, title, note: `淘宝详情页内嵌报价字段 ${key}` };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 解析淘宝分享链接/短链。
+ * 1) e.tb.cn 等短链返回的落地 HTML 内联脚本包含 var url = 'https://item.taobao.com/item.htm?id=...&price=...'；
+ * 2) 优先尝试实时详情页价格；受风控拿不到时，退回淘宝生成分享链接时写入的真实标价参数 price（明确标注非实时）；
+ * 3) 若都没有，price 为 null，由前端引导手动录入，绝不编造价格。
+ */
+export async function resolveTaobaoTarget(input: string): Promise<{
+  itemId: string;
+  price: number | null;
+  priceKind: 'live' | 'share' | 'none';
+  title: string;
+  shareUrl: string;
+  canonicalUrl: string;
+  note: string;
+}> {
+  const cleaned = cleanShareText(input);
+  const hintTitle = extractBracketHint(cleaned);
+
+  const buildResult = (
+    itemId: string,
+    sharePrice: number | null,
+    shareUrl: string,
+    live?: { price: number; title: string; note: string } | null
+  ) => {
+    const canonicalUrl = `https://item.taobao.com/item.htm?id=${itemId}`;
+    if (live) {
+      return {
+        itemId,
+        price: live.price,
+        priceKind: 'live' as const,
+        title: live.title || hintTitle || `淘宝商品 ${itemId}`,
+        shareUrl,
+        canonicalUrl,
+        note: live.note,
+      };
+    }
+    return {
+      itemId,
+      price: sharePrice,
+      priceKind: sharePrice !== null ? ('share' as const) : ('none' as const),
+      title: hintTitle || `淘宝商品 ${itemId}`,
+      shareUrl,
+      canonicalUrl,
+      note:
+        sharePrice !== null
+          ? '淘宝分享链接附带标价（创建分享时标价，非实时接口价）'
+          : '淘宝未返回免登录实时价格，请手动录入实际到手价',
+    };
+  };
+
+  if (/^\d{6,20}$/.test(cleaned.trim())) {
+    const id = cleaned.trim();
+    const live = await fetchTaobaoLivePrice(id).catch(() => null);
+    return buildResult(id, null, `https://item.taobao.com/item.htm?id=${id}`, live);
+  }
+
+  const urls = extractUrls(cleaned);
+  const tbUrls = urls.filter((u) => /taobao\.com|tmall\.com|tb\.cn/i.test(u));
+  if (!tbUrls.length) {
+    throw new Error('未识别到淘宝/天猫链接，请粘贴 e.tb.cn 分享文案、商品链接或纯数字商品 ID');
+  }
+
+  // 完整链接里已带 id 时，若短链无必要可直接解析
+  for (const u of tbUrls) {
+    const id = extractItemIdFromText(u);
+    if (id) {
+      const ps = paramFromUrl(u, 'price');
+      const sp = ps && /^\d+(?:\.\d+)?$/.test(ps) && Number(ps) > 0 ? Number(ps) : null;
+      const live = await fetchTaobaoLivePrice(id).catch(() => null);
+      return buildResult(id, sp, u, live);
+    }
+  }
+
+  // 短链：跟随跳转或解析落地页内联 var url
+  let lastErr = '';
+  for (const u of tbUrls) {
+    try {
+      const r = await httpGetDetailed(u, { 'User-Agent': MOBILE_UA, 'Accept-Language': 'zh-CN,zh;q=0.9' }, 20000);
+      const mVar = /var\s+url\s*=\s*['"]([^'"]+)['"]/.exec(r.text);
+      const targetUrl = mVar ? decodeHtmlEntities(mVar[1]) : r.finalUrl || u;
+      const itemId =
+        extractItemIdFromText(targetUrl) ||
+        extractItemIdFromText(r.finalUrl) ||
+        extractItemIdFromText(r.text);
+      if (itemId) {
+        const ps = paramFromUrl(targetUrl, 'price');
+        const sp = ps && /^\d+(?:\.\d+)?$/.test(ps) && Number(ps) > 0 ? Number(ps) : null;
+        const live = await fetchTaobaoLivePrice(itemId).catch(() => null);
+        return buildResult(itemId, sp, u, live);
+      }
+      lastErr = '短链落地页未包含商品 ID';
+    } catch (e: any) {
+      lastErr = e?.message || '短链访问失败';
+    }
+  }
+  throw new Error(`淘宝短链解析失败：${lastErr}`);
+}
+
+export async function fetchTaobaoPrice(item: any): Promise<{ price: number; note: string; live: boolean }> {
+  const params = item.params || {};
+  const ref = item.source_ref || '';
+  const itemId =
+    String(params.taobao_item_id || '') ||
+    extractItemIdFromText(ref) ||
+    (/^\d{6,20}$/.test(ref) ? ref : '');
+  if (!itemId) throw new Error('缺少淘宝商品 ID，请重新粘贴淘宝分享链接识别');
+
+  try {
+    const live = await fetchTaobaoLivePrice(itemId);
+    if (live) return { price: live.price, note: `淘宝详情页报价：${live.note}`, live: true };
+  } catch {}
+
+  const sp = Number(params.share_price);
+  if (Number.isFinite(sp) && sp > 0) {
+    return {
+      price: sp,
+      note: `淘宝分享链接附带标价（ID:${itemId}，非实时接口价）`,
+      live: false,
+    };
+  }
+  throw new Error('淘宝详情页未返回免登录明文价格（平台登录风控限制），请点击「手动录入价格」记录实际价格');
 }
 
 // ======================== 6. 通用 URL 正则 / 自建闲鱼接口 ========================

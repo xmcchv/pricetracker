@@ -8,9 +8,12 @@ import {
   fetchJinjiaHistory,
   fetchSgeOfficialCloses,
   fetchSinaGold,
+  fetchTaobaoPrice,
   fetchTgdBars,
   fetchUrlPrice,
   fetchXianyuCustomApi,
+  resolveJdTarget,
+  resolveTaobaoTarget,
 } from './collectors';
 
 const STORAGE_KEY = 'pricetracker_local_db_v1';
@@ -361,10 +364,16 @@ function updateItemRaw(id: number, payload: Record<string, any>): Item {
 async function createItemInternal(data: Record<string, any>): Promise<Item> {
   const initPrice = data.initial_price;
   const item = createItemRaw(data);
+  const initSource = data.initial_source === 'real' ? 'real' : 'manual';
   if (initPrice && Number(initPrice) > 0) {
-    addPoint(item.id, Number(initPrice), undefined, 'manual', '创建时录入价格');
+    addPoint(item.id, Number(initPrice), undefined, initSource, data.initial_note || '创建时录入价格');
   }
   if (item.source_type === 'manual') return item;
+  // 若识别阶段刚拿到真实报价并已写入首点，不再立即重复抓一遍
+  if (initSource === 'real' && initPrice > 0) {
+    saveNow();
+    return mustState().items.find((i) => i.id === item.id) || item;
+  }
   await doRefreshItem(item.id);
   saveNow();
   return mustState().items.find((i) => i.id === item.id) || item;
@@ -420,13 +429,41 @@ async function doRefreshItem(itemId: number): Promise<any> {
       return { item_id: itemId, ok: true, price, note };
     }
     if (st === 'jd') {
-      const sku = extractSku(item.source_ref || params.url || '');
+      const sku = params.sku || extractSku(item.source_ref || params.url || '');
       const r = await fetchJdPrice(sku);
       const note = `京东实时页面报价 SKU:${sku}`;
       addPoint(itemId, r.price, undefined, 'real', note);
       if (params.auto_title && r.title) updateItemRaw(itemId, { name: r.title.slice(0, 60) });
       await saveNow();
       return { item_id: itemId, ok: true, price: r.price, note };
+    }
+    if (st === 'taobao') {
+      const r = await fetchTaobaoPrice(item);
+      const latest = latestPoint(itemId);
+      if (r.live) {
+        addPoint(itemId, r.price, undefined, 'real', r.note);
+        await saveNow();
+        return { item_id: itemId, ok: true, price: r.price, note: r.note };
+      }
+      // 分享链接附带标价属于静态值：只有价格变化或还没有点时落库，避免定时任务刷出伪实时序列
+      if (!latest || latest.price !== r.price) {
+        addPoint(itemId, r.price, undefined, 'real', r.note);
+        await saveNow();
+        return {
+          item_id: itemId,
+          ok: true,
+          price: r.price,
+          note: r.note,
+          toast: `记录价 ¥${r.price}（淘宝分享链接附带标价，非实时接口价）`,
+        };
+      }
+      return {
+        item_id: itemId,
+        ok: true,
+        price: r.price,
+        note: r.note,
+        toast: `当前记录 ¥${r.price}（分享标价未变；淘宝实时促销价受风控限制，可手动录入校准）`,
+      };
     }
     if (st === 'url') {
       const r = await fetchUrlPrice(item);
@@ -464,6 +501,7 @@ function refreshableItems(): Item[] {
     (it) =>
       it.enabled &&
       (it.source_type === 'jd' ||
+        it.source_type === 'taobao' ||
         it.source_type === 'gold_spot' ||
         it.source_type === 'gold_quote' ||
         it.source_type === 'url' ||
@@ -988,9 +1026,35 @@ export const localApi = {
   },
 
   resolveJd: async (input: string) => {
-    const sku = extractSku(input || '');
-    const r = await fetchJdPrice(sku);
-    return { ok: true, sku, price: r.price, title: r.title };
+    const target = await resolveJdTarget(input || '');
+    const r = await fetchJdPrice(target.sku);
+    return {
+      ok: true,
+      platform: 'jd',
+      sku: target.sku,
+      sourceRef: target.sku,
+      price: r.price,
+      title: target.hintTitle || r.title,
+      pageTitle: r.title,
+      note: '京东移动页实时报价',
+    };
+  },
+
+  resolveTaobao: async (input: string) => {
+    const r = await resolveTaobaoTarget(input || '');
+    return {
+      ok: true,
+      platform: 'taobao',
+      itemId: r.itemId,
+      sku: r.itemId,
+      sourceRef: r.canonicalUrl,
+      price: r.price,
+      priceKind: r.priceKind,
+      title: r.title,
+      shareUrl: r.shareUrl,
+      sharePrice: r.priceKind === 'share' && r.price != null ? r.price : undefined,
+      note: r.note,
+    };
   },
 
   presets: async () => ({
@@ -999,7 +1063,8 @@ export const localApi = {
     source_types: [
       { key: 'gold_spot', label: '黄金基础金价（实时行情）' },
       { key: 'gold_quote', label: '金条/首饰金（真实挂牌价自动采集）' },
-      { key: 'jd', label: '京东商品（链接或SKU自动抓取）' },
+      { key: 'jd', label: '京东商品（短链/分享文案/SKU自动抓取）' },
+      { key: 'taobao', label: '淘宝/天猫商品（分享短链识别+手动校准）' },
       { key: 'xianyu', label: '闲鱼二手（手动录入）' },
       { key: 'url', label: '任意网页（URL+价格正则抓取）' },
       { key: 'manual', label: '纯手动记录（门店牌价/线下成交价）' },

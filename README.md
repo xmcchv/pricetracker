@@ -1,6 +1,6 @@
 # 多维价格跟踪 PriceTracker
 
-支持 **Android / iOS** 的**纯手机独立应用**（另附开发用 Web 预览）。打包装到手机后**完全独立运行，不需要开电脑、不需要局域网后端服务器**，历史数据存储在本机，行情由手机直接请求公开数据源。
+支持 **Android** 的**纯手机独立应用**（GitHub Actions 仅打包 Android APK；另附开发用 Web 预览）。打包装到手机后**完全独立运行，不需要开电脑、不需要局域网后端服务器**，历史数据存储在本机，行情由手机直接请求公开数据源。
 
 ## 一、技术架构（手机端完全自包含）
 
@@ -50,7 +50,8 @@ price_tracker/
 | 黄金·基础金价 | **上金所官网官方收盘价 + 新浪实时行情** | Au99.99、黄金 T+D 各已回填 **725 个交易日**（2024-01-02 至今）上海黄金交易所官网「每日行情」官方收盘价，并持续抓取实时行情。可在黄金页点「同步历史」重拉 |
 | 投资金条 | **银行真实挂牌价日序列**（非溢价公式） | 招商银行投资金条、建设银行龙鼎金条、工商银行如意金条、中国银行投资金条各 **365 天**真实挂牌价（来源：t-goldream 金小秘公开汇总），每 30 分钟按报价日去重更新 |
 | 品牌首饰金 | **品牌真实挂牌价日序列**（非溢价公式） | 周大福、老凤祥、周生生、老庙各 **369 个报价日**真实挂牌价（t-goldream 365 天序列 + 金价网 jinjia.com.cn 最近 100 条含当天报价合并；两源 96 个重叠日核对差异为 0）。注：挂牌价不含具体款式工费 |
-| 手机·新机（京东） | 京东移动页解析（受平台风控影响） | 已验证部分商品可抓到明文价（如茅台 1699.00）；部分自营/国补 SKU 京东会返回 `7??9` 打码价或字体混淆，采集器会**拒绝写入错误数字**并提示改用手动录入。支持粘贴京东链接/SKU、自动识别名称 |
+| 手机·新机（京东） | 京东移动页解析（支持短链跳转与防打码重试） | 支持**直接粘贴整段京东分享文案**（含 `3.cn` / `u.jd.com` 短链，自动去掉导致跳首页的 `?jkl=...` 参数并跟随跳转拿真实 SKU）、`item.jd.com` 链接或纯 SKU。京东会在明文 `jdPrice`（如 `8979.00`）与打码 `8??9` 间随机轮换，采集器最多重试 6 次、**只接受严格十进制小数价格**（拒绝截断打码值与占位价），并提取 `「...」` 标题补全商品名 |
+| 手机·新机（淘宝/天猫） | 分享短链解析（e.tb.cn / m.tb.cn）+ 手动校准 | 支持直接粘贴整段淘宝分享文案（含 `e.tb.cn` 短链和 `tk=` 参数）。短链落地页内联脚本 `var url` 可解析出真实商品 `id` 和分享标价 `price` 参数。淘宝 mtop 实时接口对非登录请求返回 `RGV587` 风控拦截，因此当详情页 HTML 无明文价时如实使用**淘宝分享链接附带标价**（备注明确标注“非实时接口价”，且重复刷新不重复刷点），并支持一键手动录入/批量导入校准 |
 | 手机·二手（闲鱼） | **手动/批量录入**（标签“手动”） | 闲鱼无免登录公开接口且有严格风控，不做伪造成交价。支持逐条录入（附成色/电池/配件备注）和批量粘贴历史成交价。若你有自建采集 API，在添加页填入接口地址（返回 `{"avg_price": 数字}`）即可自动定时采集 |
 | 其他物品 | 网页正则抓取 / 纯手动 | 任何能公开访问的网页都能配置正则提取价格，或纯手动跟踪 |
 
@@ -73,7 +74,7 @@ price_tracker/
 ## 四、如何运行
 
 ### 1. 手机直接安装独立安装包（最终使用方式，无需电脑）
-直接安装通过 GitHub Actions 打包出的 APK（或 IPA），装上即用：**数据存在手机本机、行情由手机直接抓取，电脑完全不需要开机**。
+直接安装通过 GitHub Actions 打包出的 APK，装上即用：**数据存在手机本机、行情由手机直接抓取，电脑完全不需要开机**。
 
 ### 2. 开发调试：Expo Go 预览（可选）
 1. 手机安装 **Expo Go**，与电脑在同一 Wi-Fi。
@@ -81,30 +82,31 @@ price_tracker/
 3. 此时 App 代码同样运行在**手机本地引擎**（本机存储、手机直连行情），不需要启动 Python 后端；电脑 Metro 只负责在开发期下发 JS 代码。首页已无「服务器」按钮。
 - 如需在电脑浏览器预览（`http://localhost:8081`）：默认会连接电脑上的 `backend` 服务（双击 `start-backend.bat` 启动）；加上 `?engine=local` 参数（即 `http://localhost:8081/?engine=local`）则可体验与手机一致的纯本地引擎。
 
-### 3. 通过 GitHub Actions 自动打包 APK 与 IPA（推荐，无需本机装安卓/Mac 环境）
+### 3. 通过 GitHub Actions 自动打包 Android APK 并发 Release（推荐，无需本机安卓环境）
 
-已配置 `.github/workflows/build-app.yml`，推送到 `main`/`master`、打 `v*` 标签或手动运行即可触发：
+已配置 `.github/workflows/build-app.yml`（**仅打包 Android，已移除 iOS 打包工作流**），推送到 `main`/`master`、打 `v*` 标签或手动运行即可触发：
 
 | 任务 | 运行环境 | 产物 | 说明 |
 | --- | --- | --- | --- |
-| `android-apk` | `ubuntu-latest` + JDK 17 + `expo prebuild` + Gradle | `PriceTracker-v<版本>-android.apk` | `assembleRelease` 默认用 debug keystore 签名，**可直接安装到安卓手机** |
-| `ios-ipa` | `macos-latest` + Xcode + `expo prebuild` + `xcodebuild` | `PriceTracker-v<版本>-ios-unsigned.ipa` | **未签名 IPA**，需用 AltStore / SideStore / Sideloadly 等工具自签后安装到 iPhone（或自签名分发平台） |
-| `eas-build` | 手动触发并选择 `build_type = eas` | Expo 云端构建链接 | 免消耗 GitHub 构建时长；需配置 `EXPO_TOKEN` 仓库 Secret，iOS 签名还需 Apple Developer 凭据 |
+| `android-apk` | `ubuntu-latest` + JDK 17 + `expo prebuild` + Gradle | `PriceTracker-v<版本>-android.apk` | `assembleRelease` 默认用 debug keystore 签名，**可直接安装到安卓手机**；`app/plugins/with-apk-size.js` 自动开启体积优化 |
+| `eas-build` | 手动触发并选择 `build_type = eas`（仅提交 Android） | Expo 云端构建链接 | 需配置 `EXPO_TOKEN` 仓库 Secret |
+
+**APK 为什么原先有 76MB 及瘦身原理**：Expo 默认 release APK 会把 `armeabi-v7a / arm64-v8a / x86 / x86_64` 四套原生 `.so` 全部打进去，且默认**不压缩 `.so`**（方便直接 mmap 读取），导致文件膨胀。`app/plugins/with-apk-size.js` 在 `expo prebuild` 时自动写入 `gradle.properties`：`reactNativeArchitectures=arm64-v8a`（只保留现代手机通用架构）、`expo.useLegacyPackaging=true`（压缩原生库）、`android.enableMinifyInReleaseBuilds=true` 与 `enableShrinkResourcesInReleaseBuilds=true`（R8 代码精简+资源剔除），构建日志会打印实际 APK 体积与打包的 ABI 列表。
 
 **如何获取安装包**：
-- **普通推送（提交到 `main`）**：进入 GitHub 仓库 `Actions` -> 对应那次运行 -> 底部 `Artifacts` 下载 `android-apk` 和 `ios-ipa-unsigned`（保留 30 天）。
-- **发版打标签**（自动生成带附件的 GitHub Release）：
+- **普通推送（提交到 `main`）**：进入 GitHub 仓库 `Actions` -> 对应那次运行 -> 底部 `Artifacts` 下载 `android-apk`（保留 30 天）。
+- **发版打标签**（自动创建/更新带 APK 附件的 GitHub Release）：
   ```bash
-  git tag v1.0.0
-  git push origin v1.0.0
+  git tag v1.1.0
+  git push origin v1.1.0
   ```
-  构建完成后安装包会自动上传到仓库的 `Releases` 页面，方便手机直接下载 APK。
-- **手动运行**：仓库 `Actions` -> `Build Android & iOS` -> `Run workflow`，可选 `local`（默认免密钥本地构建）或 `eas`（云端签名构建，需在 `Settings -> Secrets and variables -> Actions` 添加 `EXPO_TOKEN`）。
+  构建完成后安装包会自动上传到仓库的 `Releases` 页面，方便手机直接下载 APK（同版本重复推 tag 构建会 `--clobber` 覆盖同名 APK）。
+- **手动运行**：仓库 `Actions` -> `Build Android APK` -> `Run workflow`，可选 `local`（默认免密钥本地构建）或 `eas`（云端构建，需在 `Settings -> Secrets and variables -> Actions` 添加 `EXPO_TOKEN`）。
 
 > **手机安装后是 100% 独立应用**：所有价格点都存在手机本机，行情由手机直接访问上金所、金价网、t-goldream、新浪、京东等公开网站，**不需要电脑开机，也不需要填任何服务器地址**。首页首次打开稍等几秒即可看到自动回填的真实黄金曲线（顶部下拉可随时手动刷新行情）。卸载 App 会清除本机数据，请注意保留重要手动记录。
 
 ### 4. 本地 EAS 打包 Android APK
-`app/eas.json` 已内置 `apk`（直接出 `.apk` 安装包）与 `production`（AAB/App Store）配置。以下命令在克隆下来的仓库根目录执行：
+`app/eas.json` 已内置 `apk`（直接出 `.apk` 安装包）与 `production`（AAB）配置。以下命令在克隆下来的仓库根目录执行：
 ```bash
 cd app
 npm install -g eas-cli
@@ -112,11 +114,6 @@ eas login
 eas build --platform android --profile apk
 ```
 也可本机安装 JDK 17 与 Android SDK 后执行 `npx expo prebuild --platform android` 与 `cd android && ./gradlew assembleRelease`。
-
-### 5. iOS 说明
-代码完全使用跨平台组件（无平台特定原生模块），iOS 端无需改业务代码：
-- 开发预览：Mac 上运行 `npx expo start`，用 iPhone 相机扫码（或 iOS 模拟器 `npx expo run:ios`）。
-- 正式上架 / 签名包：`eas build --platform ios --profile production`（需 Apple Developer 账号）或 GitHub Actions 产出的未签名 IPA 用 AltStore 自签。
 
 ### 5. 电脑浏览器预览
 访问 `http://localhost:8081`（需先运行 `npx expo start --web`）。

@@ -41,6 +41,12 @@ async def refresh_item(item: dict[str, Any]) -> dict[str, Any]:
             # 真实挂牌价按报价日期入库并去重，保证每天一条真实价格点
             db.upsert_daily_real_point(item["id"], meta["quote_date"], price, note)
             pt = db.latest_point(item["id"]) or {"price": price}
+        elif st == "taobao" and not meta.get("live"):
+            # 分享链接附带标价仅在变化时记录，避免静态参数刷出伪实时曲线
+            prev = db.latest_point(item["id"])
+            if prev and abs(prev["price"] - price) < 1e-6:
+                return {"item_id": item["id"], "ok": True, "price": price, "note": note, "toast": f"记录价 ¥{price}（淘宝分享标价未变化，非实时接口价）"}
+            pt = db.add_point(item["id"], price, source="real", note=note)
         else:
             pt = db.add_point(item["id"], price, source="real", note=note)
         updates: dict[str, Any] = {}
@@ -64,7 +70,7 @@ async def refresh_all_real() -> list[dict[str, Any]]:
         for it in db.list_items()
         if it["enabled"]
         and (
-            it["source_type"] in ("jd", "gold_spot", "gold_quote", "url")
+            it["source_type"] in ("jd", "taobao", "gold_spot", "gold_quote", "url")
             or (it["source_type"] == "xianyu" and (it.get("params") or {}).get("xianyu_api_url"))
         )
     ]
@@ -190,13 +196,39 @@ async def refresh():
 
 @app.post("/api/resolve-jd")
 async def resolve_jd(body: dict[str, str]):
-    """根据京东链接/SKU 预解析商品名称与当前价格"""
-    from .collectors.jd import extract_sku, fetch_jd_price
+    """根据京东链接/短链/分享文案/SKU 预解析商品名称与当前价格"""
+    from .collectors.jd import fetch_jd_price, resolve_jd_target
 
     try:
-        sku = extract_sku(body.get("input", ""))
-        price, title = await fetch_jd_price(sku)
-        return {"ok": True, "sku": sku, "price": price, "title": title}
+        sku, hint = await resolve_jd_target(body.get("input", ""))
+        price, page_title = await fetch_jd_price(sku)
+        return {
+            "ok": True,
+            "platform": "jd",
+            "sku": sku,
+            "sourceRef": sku,
+            "price": price,
+            "title": hint or page_title,
+            "pageTitle": page_title,
+            "note": "京东移动页实时报价",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/resolve-taobao")
+async def resolve_taobao(body: dict[str, str]):
+    """解析淘宝/天猫分享链接（支持 e.tb.cn 短链与整段分享文案）"""
+    from .collectors.taobao import resolve_taobao_target
+
+    try:
+        r = await resolve_taobao_target(body.get("input", ""))
+        return {
+            **r,
+            "platform": "taobao",
+            "sku": r["itemId"],
+            "sourceRef": r["canonicalUrl"],
+        }
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -299,7 +331,7 @@ async def _create_item_internal(data: dict[str, Any]) -> dict[str, Any]:
     item = db.create_item(data)
     if init_price and init_price > 0:
         db.add_point(item["id"], init_price, source="manual", note="创建时录入价格")
-    if item["source_type"] in ("jd", "gold_spot", "gold_quote", "url"):
+    if item["source_type"] in ("jd", "taobao", "gold_spot", "gold_quote", "url"):
         await refresh_item(item)
     elif item["source_type"] == "xianyu" and payload_xianyu_api(item):
         await refresh_item(item)

@@ -67,7 +67,10 @@ const remoteApi = {
     request<import('./types').Item>(`/api/items/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteItem: (id: number) => request(`/api/items/${id}`, { method: 'DELETE' }),
   refreshOne: (id: number) =>
-    request<{ ok: boolean; price?: number; error?: string; message?: string }>(`/api/items/${id}/refresh`, { method: 'POST' }),
+    request<{ ok: boolean; price?: number; error?: string; message?: string; toast?: string }>(
+      `/api/items/${id}/refresh`,
+      { method: 'POST' }
+    ),
   addPrice: (id: number, body: { price: number; ts?: number; note?: string }) =>
     request(`/api/items/${id}/prices`, { method: 'POST', body: JSON.stringify(body) }),
   batchPrices: (id: number, text: string) =>
@@ -80,7 +83,33 @@ const remoteApi = {
   compare: (ids: number[], days: number) =>
     request<{ series: import('./types').CompareSeries[] }>(`/api/compare?ids=${ids.join(',')}&days=${days}`),
   resolveJd: (input: string) =>
-    request<{ ok: boolean; sku: string; price: number; title: string }>('/api/resolve-jd', {
+    request<{
+      ok: boolean;
+      platform?: string;
+      sku: string;
+      sourceRef?: string;
+      price: number;
+      title: string;
+      pageTitle?: string;
+      note?: string;
+    }>('/api/resolve-jd', {
+      method: 'POST',
+      body: JSON.stringify({ input }),
+    }),
+  resolveTaobao: (input: string) =>
+    request<{
+      ok: boolean;
+      platform?: string;
+      itemId: string;
+      sku: string;
+      sourceRef?: string;
+      price: number | null;
+      priceKind?: 'live' | 'share' | 'none';
+      title: string;
+      shareUrl?: string;
+      sharePrice?: number;
+      note?: string;
+    }>('/api/resolve-taobao', {
       method: 'POST',
       body: JSON.stringify({ input }),
     }),
