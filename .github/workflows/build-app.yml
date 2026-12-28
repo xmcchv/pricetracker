@@ -1,0 +1,251 @@
+name: Build Android & iOS
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: '构建方式：local = GitHub 本地打包（免密钥）；eas = Expo EAS 云端打包'
+        type: choice
+        options:
+          - local
+          - eas
+        default: local
+      include_ios_eas:
+        description: 'EAS 模式下是否同时提交 iOS 构建（需已配置 Apple Developer 凭据）'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+        default: 'false'
+
+permissions:
+  contents: write
+
+env:
+  CI: 1
+  EXPO_NO_TELEMETRY: 1
+
+concurrency:
+  group: build-app-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_type || 'push' }}
+  cancel-in-progress: true
+
+jobs:
+  # =========================================================
+  # Android：在 Ubuntu 上执行 expo prebuild + Gradle assembleRelease
+  # Expo 默认模板使用 debug keystore 对 release 签名，APK 可直接安装
+  # =========================================================
+  android-apk:
+    name: Android APK (Local)
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.build_type != 'eas' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Generate native Android project (expo prebuild)
+        working-directory: app
+        run: npx expo prebuild --platform android --clean
+
+      - name: Build release APK
+        working-directory: app/android
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Collect APK artifact
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./app/package.json').version")
+          mkdir -p out
+          APK_PATH=$(find app/android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "Release APK not found!" >&2
+            exit 1
+          fi
+          cp "$APK_PATH" "out/PriceTracker-v${VERSION}-android.apk"
+          ls -lh out/
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: out/*-android.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload APK to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --generate-notes
+          gh release upload "$TAG" out/*-android.apk --repo "$GITHUB_REPOSITORY" --clobber
+
+  # =========================================================
+  # iOS：在 macOS 上执行 expo prebuild + xcodebuild
+  # 不配置 Apple 证书时产出未签名 IPA，可用 AltStore / Sideloadly 等自签后安装
+  # =========================================================
+  ios-ipa:
+    name: iOS IPA (Local Unsigned)
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.build_type != 'eas' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install dependencies
+        working-directory: app
+        run: npm ci
+
+      - name: Generate native iOS project and install Pods (expo prebuild)
+        working-directory: app
+        run: npx expo prebuild --platform ios --clean
+
+      - name: Build unsigned iOS Release app
+        working-directory: app/ios
+        run: |
+          set -euo pipefail
+          WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
+          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" -json | python3 -c "import sys, json; print(json.load(sys.stdin)['workspace']['schemes'][0])")
+          echo "Workspace: $WORKSPACE | Scheme: $SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./app/package.json').version")
+          APP_PATH=$(find app/ios/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Built .app bundle not found!" >&2
+            exit 1
+          fi
+          mkdir -p out/ipa/Payload
+          cp -R "$APP_PATH" out/ipa/Payload/
+          (cd out/ipa && zip -qry "../PriceTracker-v${VERSION}-ios-unsigned.ipa" Payload)
+          ls -lh out/
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa-unsigned
+          path: out/*-ios-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload IPA to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --generate-notes
+          gh release upload "$TAG" out/*-ios-unsigned.ipa --repo "$GITHUB_REPOSITORY" --clobber
+
+  # =========================================================
+  # 可选：Expo EAS 云端打包（手动触发选择 build_type = eas）
+  # 需要在仓库 Settings -> Secrets and variables -> Actions 配置 EXPO_TOKEN
+  # iOS 签名包还需要在 Expo 项目里配置好 Apple Developer 凭据
+  # =========================================================
+  eas-build:
+    name: EAS Cloud Build
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_type == 'eas' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install dependencies and eas-cli
+        working-directory: app
+        run: |
+          npm ci
+          npm install --global eas-cli
+
+      - name: Check EXPO_TOKEN
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: |
+          if [ -z "$EXPO_TOKEN" ]; then
+            echo "::error::未配置 EXPO_TOKEN 密钥，请在仓库 Settings -> Secrets and variables -> Actions 中添加后再运行 EAS 模式。"
+            exit 1
+          fi
+
+      - name: Submit Android APK build to EAS
+        working-directory: app
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: npx eas-cli build --platform android --profile apk --non-interactive --no-wait
+
+      - name: Submit iOS build to EAS
+        if: ${{ github.event.inputs.include_ios_eas == 'true' }}
+        working-directory: app
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+        run: npx eas-cli build --platform ios --profile production --non-interactive --no-wait

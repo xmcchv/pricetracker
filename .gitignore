@@ -1,0 +1,43 @@
+# Node / Expo
+node_modules/
+.expo/
+dist/
+web-build/
+*.log
+npm-debug.*
+
+# Native prebuild output (generated in CI / local builds)
+app/android/
+app/ios/
+
+# Android / iOS local signing & config
+local.properties
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+*.ipa
+
+# Python / Backend
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+backend/.venv/
+.venv/
+
+# Local database & backups (keep local data private)
+backend/price_tracker.db
+backend/price_tracker.db-*
+backend/backups/
+
+# Local assistant / workspace / design files
+.workbuddy/
+preview/
+*.miora
+
+# Env & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
