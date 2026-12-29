@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -15,8 +15,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { api } from '../api';
 import PriceChart from '../components/PriceChart';
 import { CATEGORY_BADGE_COLORS, CATEGORY_LABELS, theme } from '../theme';
-import { HistoryResponse } from '../types';
-import { formatDateShort, formatDateTime, formatPrice, formatSigned, sourceLabel, trendColor } from '../utils';
+import { CandlePoint, GoldIntradayResponse, HistoryResponse } from '../types';
+import { formatDateShort, formatDateTime, formatPrice, formatSigned, formatTimeOnly, sourceLabel, trendColor } from '../utils';
 import { useStore } from '../store';
 
 const RANGES = [
@@ -52,11 +52,76 @@ export default function DetailScreen({
   const [targetDir, setTargetDir] = useState('below');
   const [editingTarget, setEditingTarget] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [chartMode, setChartMode] = useState<'line' | 'kline'>('line');
+  const [goldCandles, setGoldCandles] = useState<CandlePoint[] | null>(null);
+  const [candlesLoading, setCandlesLoading] = useState(false);
+  const [intraday, setIntraday] = useState<GoldIntradayResponse | null>(null);
+  const [intradayErr, setIntradayErr] = useState<string | null>(null);
+  const isGoldSpot = data?.item.source_type === 'gold_spot';
 
   const showToast = (m: string) => {
     setToast(m);
     setTimeout(() => setToast(null), 3500);
   };
+
+  useEffect(() => {
+    setChartMode('line');
+    setGoldCandles(null);
+    setIntraday(null);
+    setIntradayErr(null);
+  }, [id]);
+
+  // 基础金价：当日分时实时行情，每 30 秒自动刷新
+  useEffect(() => {
+    if (!isGoldSpot) return;
+    let cancelled = false;
+    const run = async () => {
+      try {
+        const r = await api.goldIntraday(id);
+        if (!cancelled) {
+          setIntraday(r);
+          setIntradayErr(null);
+        }
+      } catch (e: any) {
+        if (!cancelled) setIntradayErr(e?.message || '实时分时行情获取失败');
+      }
+    };
+    run();
+    const timer = setInterval(run, 30000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [id, isGoldSpot]);
+
+  // 基础金价 K 线模式：按需加载真实日K OHLC
+  useEffect(() => {
+    if (!isGoldSpot || chartMode !== 'kline' || goldCandles) return;
+    let cancelled = false;
+    setCandlesLoading(true);
+    api
+      .goldCandles(id)
+      .then((r) => {
+        if (!cancelled) setGoldCandles(r.candles);
+      })
+      .catch((e: any) => {
+        if (!cancelled) showToast(e.message || '日K数据获取失败');
+      })
+      .finally(() => {
+        if (!cancelled) setCandlesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, isGoldSpot, chartMode, goldCandles]);
+
+  const visibleCandles = useMemo(() => {
+    if (!goldCandles || !goldCandles.length) return undefined;
+    if (!days) return goldCandles;
+    const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
+    const filtered = goldCandles.filter((c) => c.ts >= cutoff);
+    return filtered.length ? filtered : goldCandles.slice(-Math.min(30, goldCandles.length));
+  }, [goldCandles, days]);
 
   const load = useCallback(async () => {
     try {
@@ -188,6 +253,24 @@ export default function DetailScreen({
   const lineColor = item.params?.color || (stats.change_pct ?? 0) > 0 ? (item.params?.color || theme.primary) : theme.primary;
   const isGoldCategory = item.category.startsWith('gold');
   const dec = stats.current != null && stats.current < 1000 ? 2 : stats.current != null && stats.current % 1 !== 0 ? 2 : 0;
+  const gq = intraday?.quote || null;
+  const intradayColor = gq ? (gq.change > 0 ? theme.up : gq.change < 0 ? theme.down : theme.flat) : theme.flat;
+  const intradaySeries =
+    intraday && intraday.points.length
+      ? [
+          {
+            label: '实时价',
+            color: intradayColor === theme.flat ? theme.primary : intradayColor,
+            points: intraday.points.map((p) => ({ ts: p.ts, value: p.price })),
+          },
+          {
+            label: '均价',
+            color: '#94A3B8',
+            points: intraday.points.map((p) => ({ ts: p.ts, value: p.avg })),
+            dashed: true,
+          },
+        ]
+      : [];
 
   const body = (
     <>
@@ -275,11 +358,72 @@ export default function DetailScreen({
           </View>
         </View>
 
+        {/* 基础金价：当日实时分时行情 */}
+        {isGoldSpot && (
+          <View style={styles.card}>
+            <View style={styles.chartHeader}>
+              <Text style={styles.cardTitle}>今日实时行情（分时）</Text>
+              <Text style={styles.mutedText}>
+                {gq?.time ? `更新 ${formatTimeOnly(Math.floor(gq.time / 1000))} · 30秒自动刷新` : '30秒自动刷新'}
+              </Text>
+            </View>
+            {gq ? (
+              <>
+                <View style={styles.quoteMainRow}>
+                  <Text style={[styles.quotePrice, { color: intradayColor }]}>¥{formatPrice(gq.price, 2)}</Text>
+                  <Text style={[styles.quoteChange, { color: intradayColor }]}>
+                    {gq.change >= 0 ? '+' : ''}
+                    {gq.change.toFixed(2)} ({gq.changePct >= 0 ? '+' : ''}
+                    {gq.changePct.toFixed(2)}%)
+                  </Text>
+                </View>
+                <View style={styles.quoteGrid}>
+                  <QuoteCell label="今开" value={formatPrice(gq.open, 2)} />
+                  <QuoteCell label="最高" value={formatPrice(gq.high, 2)} color={theme.up} />
+                  <QuoteCell label="最低" value={formatPrice(gq.low, 2)} color={theme.down} />
+                  <QuoteCell label="昨收" value={formatPrice(gq.prevClose, 2)} />
+                </View>
+                {intradaySeries.length > 0 && (
+                  <PriceChart
+                    series={intradaySeries}
+                    height={190}
+                    unit="元/克"
+                    targetPrice={null}
+                    avgPrice={null}
+                    decimals={2}
+                  />
+                )}
+                <Text style={styles.intradayNote}>
+                  分时图含夜盘交易时段，每30秒自动刷新 · 公开行情源：金投网/同花顺
+                  {intradayErr ? ` · 最近一次刷新失败：${intradayErr}` : ''}
+                </Text>
+              </>
+            ) : (
+              <View style={{ paddingVertical: 18, alignItems: 'center' }}>
+                <ActivityIndicator color={theme.primary} />
+                {!!intradayErr && <Text style={[styles.mutedText, { marginTop: 6 }]}>{intradayErr}</Text>}
+              </View>
+            )}
+          </View>
+        )}
+
         {/* 图表卡 */}
         <View style={styles.card}>
           <View style={styles.chartHeader}>
             <Text style={styles.cardTitle}>历史价格走势</Text>
-            <Text style={styles.mutedText}>真实记录</Text>
+            <View style={styles.modeSwitch}>
+              {(['line', 'kline'] as const).map((m) => (
+                <TouchableOpacity
+                  key={m}
+                  onPress={() => setChartMode(m)}
+                  style={[styles.modeBtn, chartMode === m && styles.modeBtnActive]}
+                >
+                  <Text style={[styles.modeText, chartMode === m && styles.modeTextActive]}>
+                    {m === 'line' ? '折线' : 'K线'}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
           </View>
           <View style={styles.rangeRow}>
             {RANGES.map((r) => {
@@ -298,7 +442,19 @@ export default function DetailScreen({
             unit={item.unit}
             decimals={dec}
             height={240}
+            chartMode={chartMode}
+            candles={isGoldSpot ? visibleCandles : undefined}
           />
+          {chartMode === 'kline' && isGoldSpot && candlesLoading && !visibleCandles && (
+            <Text style={styles.klineNote}>正在加载真实日K数据…</Text>
+          )}
+          <Text style={styles.klineNote}>
+            {chartMode === 'kline'
+              ? isGoldSpot
+                ? '日K线：真实开盘/最高/最低/收盘价（红涨绿跌）；K线过多时自动合并为周/月'
+                : '日K线：按每日收盘价推算（开盘=前收，高低=当日极值，红涨绿跌）；K线过多时自动合并为周/月'
+              : '真实记录'}
+          </Text>
           <View style={styles.minMaxRow}>
             <Text style={styles.minMaxText}>最低：{formatPrice(stats.low, dec)}</Text>
             <Text style={styles.minMaxText}>平均：{formatPrice(stats.avg, dec)}（虚线）</Text>
@@ -481,6 +637,15 @@ function StatCell({ label, value, color, sub }: { label: string; value: string; 
   );
 }
 
+function QuoteCell({ label, value, color }: { label: string; value: string; color?: string }) {
+  return (
+    <View style={styles.quoteCell}>
+      <Text style={styles.quoteCellLabel}>{label}</Text>
+      <Text style={[styles.quoteCellVal, color ? { color } : null]}>{value}</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: theme.bg },
   topBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 14, paddingVertical: 10, gap: 6 },
@@ -506,6 +671,20 @@ const styles = StyleSheet.create({
   goldPillText: { fontSize: 11, fontWeight: '700', color: '#92600A' },
   chartHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
   cardTitle: { fontSize: 15, fontWeight: '700', color: theme.text, marginBottom: 6 },
+  modeSwitch: { flexDirection: 'row', backgroundColor: '#EEF1F6', borderRadius: 8, padding: 2 },
+  modeBtn: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 6 },
+  modeBtnActive: { backgroundColor: '#fff', elevation: 1 },
+  modeText: { fontSize: 11, fontWeight: '600', color: theme.subtext },
+  modeTextActive: { color: theme.primary, fontWeight: '800' },
+  quoteMainRow: { flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 10, marginBottom: 8 },
+  quotePrice: { fontSize: 26, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  quoteChange: { fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  quoteGrid: { flexDirection: 'row', backgroundColor: '#F8FAFF', borderRadius: 10, paddingVertical: 8, marginBottom: 6, borderWidth: 1, borderColor: '#E3EAFB' },
+  quoteCell: { flex: 1, alignItems: 'center' },
+  quoteCellLabel: { fontSize: 10, color: theme.subtext, marginBottom: 2 },
+  quoteCellVal: { fontSize: 13, fontWeight: '700', color: theme.text, fontVariant: ['tabular-nums'] },
+  intradayNote: { fontSize: 10, color: theme.muted, textAlign: 'center', lineHeight: 15, marginTop: 6 },
+  klineNote: { fontSize: 10, color: theme.muted, marginTop: 6, lineHeight: 15 },
   toggleChip: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 12, backgroundColor: '#F1F3F8' },
   toggleChipText: { fontSize: 11, color: theme.subtext, fontWeight: '600' },
   rangeRow: { flexDirection: 'row', backgroundColor: '#F1F3F8', borderRadius: 10, padding: 3, marginBottom: 10 },

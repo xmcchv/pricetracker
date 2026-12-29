@@ -145,13 +145,13 @@ export default function HomeScreen() {
         {/* 黄金独立专区 */}
         {showGoldSection && goldEntry && (
           <View style={styles.goldZoneCard}>
-            <TouchableOpacity activeOpacity={0.85} onPress={() => navigate({ name: 'product', id: goldEntry.product.id, role: 'bar' })}>
+            <TouchableOpacity activeOpacity={0.85} onPress={() => navigate({ name: 'product', id: goldEntry.product.id, role: 'base' })}>
               <View style={styles.goldZoneHeader}>
                 <View style={styles.goldIconWrap}>
                   <Text style={{ color: '#fff', fontSize: 13, fontWeight: '800' }}>金</Text>
                 </View>
                 <Text style={styles.goldZoneTitle}>{goldEntry.product.name}（独立专区）</Text>
-                <Text style={styles.goldZoneHint}>默认进入金条 ›</Text>
+                <Text style={styles.goldZoneHint}>默认进入基础金价 ›</Text>
               </View>
 
               {(() => {
@@ -290,7 +290,9 @@ export default function HomeScreen() {
                     style={styles.quickCell}
                     onPress={() => navigate({ name: 'product', id: e.product.id, role: 'new' })}
                   >
-                    <Text style={styles.quickLabel}>全新价格</Text>
+                    <Text style={styles.quickLabel}>
+                      全新价格{e.roles['new']?.count ? ` · ${e.roles['new'].count}个链接` : ''}
+                    </Text>
                     <Text style={styles.quickVal}>{fmtBriefPrice(e.roles['new'])}</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
@@ -304,9 +306,14 @@ export default function HomeScreen() {
               ) : (
                 <View style={styles.generalFoot}>
                   <Text style={styles.subInfo}>
-                    {p?.stats_range?.low_percentile != null ? `当前低于历史 ${p.stats_range.low_percentile}% 的价格` : '点击查看走势详情'}
+                    {(() => {
+                      const brief = e.roles['default'] || e.roles['new'];
+                      if (brief && brief.count > 1) return `${brief.count} 个链接比价 · ${fmtBriefPrice(brief)}`;
+                      if (p?.stats_range?.low_percentile != null) return `当前低于历史 ${p.stats_range.low_percentile}% 的价格`;
+                      return '点击查看走势详情';
+                    })()}
                   </Text>
-                  <Text style={styles.linkText}>详情 ›</Text>
+                  <Text style={styles.linkText}>比价详情 ›</Text>
                 </View>
               )}
             </TouchableOpacity>

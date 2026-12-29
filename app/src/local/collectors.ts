@@ -5,6 +5,8 @@
  * 原则：只返回真实公开报价或手动记录，绝不生成演示/模型估算数据。
  */
 
+import type { CandlePoint, GoldIntradayPoint, GoldIntradayResponse } from '../types';
+
 export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
 
 let customFetchImpl: FetchImpl | null = null;
@@ -280,6 +282,147 @@ export async function fetchSinaGold(): Promise<Record<string, number>> {
   return out;
 }
 
+// ======================== 4b. 上海黄金交易所现货（Au99.99 / Au(T+D)）分时与日K ========================
+
+export const GOLD_SPOT_QUOTE_CODES: Record<string, string> = {
+  au9999: 'JO_71',
+  autd: 'JO_9753',
+};
+
+const GOLD_QUOTE_HEADERS = {
+  'User-Agent': MOBILE_UA,
+  Referer: 'https://m.cngold.org/quote/gjs/jjs_hj9999.html',
+};
+
+function extractJsonPayload(text: string): any {
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first < 0 || last <= first) throw new Error('行情接口返回格式异常');
+  return JSON.parse(text.slice(first, last + 1));
+}
+
+/**
+ * 当日分时实时行情（金投网/同花顺公开接口，含夜盘）：
+ * - todayMin.htm 返回当日整个交易时段每分钟价格/均价/成交量（未发生时段为 -1，已过滤）
+ * - quoteCenter/realTime.htm 返回最新价、开/高/低/昨收、涨跌额/幅
+ */
+export async function fetchGoldIntraday(ref: string): Promise<GoldIntradayResponse> {
+  const code = GOLD_SPOT_QUOTE_CODES[ref];
+  if (!code) throw new Error(`暂不支持该金价品种的分时行情：${ref}`);
+  const [minText, quoteText] = await Promise.all([
+    httpGetText(`https://api.jijinhao.com/sQuoteCenter/todayMin.htm?code=${code}`, GOLD_QUOTE_HEADERS, 15000),
+    httpGetText(`https://api.jijinhao.com/quoteCenter/realTime.htm?codes=${code}`, GOLD_QUOTE_HEADERS, 15000).catch(() => ''),
+  ]);
+
+  const minJson = extractJsonPayload(minText);
+  const rawPts = Array.isArray(minJson?.data) ? minJson.data : [];
+  const points: GoldIntradayPoint[] = [];
+  for (const row of rawPts) {
+    const price = Number(row?.price);
+    const avg = Number(row?.avg_price);
+    const tsMs = Number(row?.date);
+    if (!(price > 0) || !Number.isFinite(tsMs) || tsMs <= 0) continue;
+    points.push({
+      ts: Math.floor(tsMs / 1000),
+      time: String(row?.time || ''),
+      price: Math.round(price * 100) / 100,
+      avg: avg > 0 ? Math.round(avg * 100) / 100 : Math.round(price * 100) / 100,
+      volume: Number(row?.volume) > 0 ? Number(row.volume) : 0,
+    });
+  }
+  if (!points.length) throw new Error('当日分时行情暂未开盘或无数据');
+
+  let quote: GoldIntradayResponse['quote'] = null;
+  try {
+    const qj = extractJsonPayload(quoteText);
+    const q = qj?.[code];
+    if (q) {
+      const price = Number(q.q6 ?? q.q63);
+      const prevClose = Number(q.q2 ?? q.q64);
+      const open = Number(q.q1);
+      const high = Number(q.q3);
+      const low = Number(q.q4);
+      if (price > 0 && prevClose > 0) {
+        quote = {
+          price: Math.round(price * 100) / 100,
+          open: open > 0 ? Math.round(open * 100) / 100 : Math.round(price * 100) / 100,
+          high: high > 0 ? Math.round(high * 100) / 100 : Math.round(price * 100) / 100,
+          low: low > 0 ? Math.round(low * 100) / 100 : Math.round(price * 100) / 100,
+          prevClose: Math.round(prevClose * 100) / 100,
+          change: Math.round((Number(q.q70) || price - prevClose) * 100) / 100,
+          changePct: Math.round((Number(q.q80) || ((price - prevClose) / prevClose) * 100) * 100) / 100,
+          volume: Number(q.q60) > 0 ? Number(q.q60) : 0,
+          time: Number(q.time) > 0 ? Number(q.time) : Date.now(),
+        };
+      }
+    }
+  } catch {}
+
+  // 用最新实时价补一个点，让分时曲线末端与最新报价一致
+  if (quote && quote.time) {
+    const last = points[points.length - 1];
+    if (quote.time / 1000 > last.ts + 5) {
+      const d = new Date(quote.time + 8 * 3600 * 1000);
+      const hh = String(d.getUTCHours()).padStart(2, '0');
+      const mm = String(d.getUTCMinutes()).padStart(2, '0');
+      points.push({
+        ts: Math.floor(quote.time / 1000),
+        time: `${hh}:${mm}`,
+        price: quote.price,
+        avg: last.avg,
+        volume: last.volume,
+      });
+    } else if (quote.price > 0) {
+      points[points.length - 1] = { ...last, price: quote.price };
+    }
+  }
+
+  return { ref, code, points, quote };
+}
+
+const goldCandleCache = new Map<string, { at: number; data: CandlePoint[] }>();
+
+/** 现货黄金日K（真实开/高/低/收），Au99.99 可回溯至 2006 年；页面会话内缓存 10 分钟 */
+export async function fetchGoldDailyCandles(ref: string): Promise<CandlePoint[]> {
+  const code = GOLD_SPOT_QUOTE_CODES[ref];
+  if (!code) throw new Error(`暂不支持该金价品种的日K：${ref}`);
+  const cached = goldCandleCache.get(code);
+  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.data;
+  const text = await httpGetText(
+    `https://api.jijinhao.com/sQuoteCenter/kDataList.htm?code=${code}&pageSize=100`,
+    GOLD_QUOTE_HEADERS,
+    25000
+  );
+  const j = extractJsonPayload(text);
+  // data 可能分为多个周期分片，首片即完整日K序列（约 5000 个交易日）；其余分片为聚合/重叠数据，忽略
+  const chunks = Array.isArray(j?.data) ? j.data : [];
+  const flat: any[] = Array.isArray(chunks[0]) ? chunks[0] : chunks;
+  const byTs = new Map<number, CandlePoint>();
+  const now = Math.floor(Date.now() / 1000);
+  for (const r of flat) {
+    const m = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(String(r?.day || ''));
+    const open = Number(r?.open);
+    const high = Number(r?.high);
+    const low = Number(r?.low);
+    const close = Number(r?.close);
+    if (!m || !(open > 0) || !(high > 0) || !(low > 0) || !(close > 0)) continue;
+    const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    let ts = Math.floor(Date.UTC(y, mo - 1, d, 7, 0, 0) / 1000); // 北京时间 15:00
+    if (ts > now) ts = now; // 当日尚未收盘的夜盘/盘中 K 线固定在当前时间
+    byTs.set(ts, {
+      ts,
+      open: Math.round(open * 100) / 100,
+      high: Math.round(high * 100) / 100,
+      low: Math.round(low * 100) / 100,
+      close: Math.round(close * 100) / 100,
+    });
+  }
+  const out = Array.from(byTs.values()).sort((a, b) => a.ts - b.ts);
+  if (!out.length) throw new Error('未获取到黄金日K数据');
+  goldCandleCache.set(code, { at: Date.now(), data: out });
+  return out;
+}
+
 // ======================== 5. 分享文案清洗 / 京东 / 淘宝 ========================
 
 export interface FetchDetail {
@@ -347,6 +490,58 @@ function extractItemIdFromText(s: string): string {
   if (m) return m[1];
   const m2 = /"(?:itemId|item_id|itemid)"\s*:\s*"?(\d{6,20})"?/.exec(s || '');
   return m2 ? m2[1] : '';
+}
+
+export type ShopPlatformKey =
+  | 'jd'
+  | 'taobao'
+  | 'pdd'
+  | 'douyin'
+  | 'suning'
+  | 'vip'
+  | 'dewu'
+  | '1688'
+  | 'other';
+
+export interface ShopPlatformInfo {
+  key: ShopPlatformKey;
+  label: string;
+  color: string;
+  /** 是否支持免登录自动抓取现价（京东/淘宝走手动点击刷新） */
+  autoFetch: boolean;
+}
+
+export const SHOP_PLATFORMS: Record<ShopPlatformKey, ShopPlatformInfo> = {
+  jd: { key: 'jd', label: '京东', color: '#E1251B', autoFetch: true },
+  taobao: { key: 'taobao', label: '淘宝/天猫', color: '#FF5000', autoFetch: true },
+  pdd: { key: 'pdd', label: '拼多多', color: '#D92E2E', autoFetch: false },
+  douyin: { key: 'douyin', label: '抖音', color: '#1F1F2E', autoFetch: false },
+  suning: { key: 'suning', label: '苏宁', color: '#F5A400', autoFetch: false },
+  vip: { key: 'vip', label: '唯品会', color: '#D91F4C', autoFetch: false },
+  dewu: { key: 'dewu', label: '得物', color: '#00A79D', autoFetch: false },
+  '1688': { key: '1688', label: '1688', color: '#FF6A00', autoFetch: false },
+  other: { key: 'other', label: '其他平台', color: '#64748B', autoFetch: false },
+};
+
+/** 识别任意电商平台链接/分享文案所属平台（用于同一商品的多链接比价） */
+export function detectShopPlatform(input: string): ShopPlatformInfo {
+  const t = cleanShareText(input || '');
+  const urls = extractUrls(t).join(' ');
+  const all = `${urls} ${t.slice(0, 120)}`;
+  if (/jd\.com|3\.cn|jd\.cn|jd\.hk/i.test(all) || /【京东】/.test(t)) return SHOP_PLATFORMS.jd;
+  if (/taobao\.com|tmall\.com|tb\.cn/i.test(all) || /【淘宝】|【天猫】/.test(t)) return SHOP_PLATFORMS.taobao;
+  if (/yangkeduo\.com|pinduoduo\.com|pddpic\.com|拼多多/i.test(all)) return SHOP_PLATFORMS.pdd;
+  if (/jinritemai\.com|douyin\.com|iesdouyin\.com|抖音/i.test(all)) return SHOP_PLATFORMS.douyin;
+  if (/suning\.com|苏宁/i.test(all)) return SHOP_PLATFORMS.suning;
+  if (/vip\.com|唯品会/i.test(all)) return SHOP_PLATFORMS.vip;
+  if (/dewu\.com|得物/i.test(all)) return SHOP_PLATFORMS.dewu;
+  if (/1688\.com/i.test(all)) return SHOP_PLATFORMS['1688'];
+  return SHOP_PLATFORMS.other;
+}
+
+/** 从分享文案中提取第一个 http(s) 链接（用于保存与打开原链接） */
+export function extractFirstUrl(input: string): string {
+  return extractUrls(cleanShareText(input || ''))[0] || '';
 }
 
 /** 纯文本判断分享文案属于京东还是淘宝/天猫 */
@@ -660,11 +855,55 @@ export async function fetchXianyuCustomApi(item: any): Promise<{ price: number; 
 }
 
 export const BANK_BAR_PRESETS = [
-  { section: 'bank-cmb', name: '招商银行投资金条', short: '招行投资', color: '#B7791F' },
-  { section: 'ccb-longding', name: '建设银行龙鼎金条', short: '建行龙鼎', color: '#2B6CB0' },
-  { section: 'bank-icbc', name: '工商银行如意金条', short: '工行如意', color: '#C53030' },
-  { section: 'bank-boc', name: '中国银行投资金条', short: '中行金条', color: '#2F855A' },
+  { section: 'bank-cmb', name: '招商银行投资金条', short: '招行投资', color: '#B7791F', cngoldCode: 'JO_346445' },
+  { section: 'ccb-longding', name: '建设银行龙鼎金条', short: '建行龙鼎', color: '#2B6CB0', cngoldCode: 'JO_78648' },
+  { section: 'bank-icbc', name: '工商银行如意金条', short: '工行如意', color: '#C53030', cngoldCode: 'JO_78650' },
+  { section: 'bank-boc', name: '中国银行投资金条', short: '中行金条', color: '#2F855A', cngoldCode: 'JO_78649' },
 ];
+
+/**
+ * 金投网/同花顺「国内实物黄金行情」银行金条历史日报价（免登录公开接口）。
+ * 建行/工行/中行可回溯到 2016-04 起约 2600+ 个报价日，招行可回溯到 2025-06 起约 460+ 个报价日；
+ * 与 t-goldream 最近 365 天逐日核对基本一致（仅个别日期源站自身有跳点）。
+ */
+export async function fetchCngoldBankBarHistory(code: string): Promise<[string, number][]> {
+  const byDay: Record<string, number> = {};
+  let totalPages = 1;
+  for (let page = 1; page <= totalPages && page <= 12; page++) {
+    const url = `https://api.jijinhao.com/history/quote.htm?code=${encodeURIComponent(code)}&pageSize=500&currentPage=${page}`;
+    const text = await httpGetText(
+      url,
+      {
+        'User-Agent': MOBILE_UA,
+        Referer: 'https://m.cngold.org/datacenter/futures/gjs/gjsjt.html',
+        Accept: 'application/json',
+      },
+      20000
+    );
+    let parsed: any;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('金投网历史行情返回格式异常');
+    }
+    const root = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!root || !Array.isArray(root.data)) throw new Error('金投网历史行情返回为空');
+    const pages = Number(root.totalPage);
+    if (Number.isFinite(pages) && pages > 1) totalPages = Math.min(pages, 12);
+    for (const row of root.data) {
+      const q = row?.quote;
+      const day = String(q?.q59 || '').slice(0, 10);
+      const price = Number(q?.q1);
+      if (/^20\d{2}-\d{2}-\d{2}$/.test(day) && Number.isFinite(price) && price > 100) {
+        byDay[day] = Math.round(price * 100) / 100;
+      }
+    }
+    if (page < totalPages) await sleep(180);
+  }
+  const out = Object.entries(byDay).sort((a, b) => (a[0] < b[0] ? -1 : 1)) as [string, number][];
+  if (out.length < 30) throw new Error(`金投网未返回足够的银行金条历史报价（${code}）`);
+  return out;
+}
 
 export const JEWELRY_BRAND_PRESETS = [
   { section: 'zhoudafu', slug: 'chowtaifook', brand: '周大福', name: '周大福首饰金', color: '#C05621' },

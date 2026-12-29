@@ -4,6 +4,9 @@ import {
   BANK_BAR_PRESETS,
   JEWELRY_BRAND_PRESETS,
   extractSku,
+  fetchCngoldBankBarHistory,
+  fetchGoldDailyCandles,
+  fetchGoldIntraday,
   fetchJdPrice,
   fetchJinjiaHistory,
   fetchSgeOfficialCloses,
@@ -33,6 +36,7 @@ interface LocalState {
   meta: {
     firstBackfillDone?: boolean;
     firstBackfillAttempted?: boolean;
+    barHistoryV2Done?: boolean;
     lastAutoRefresh?: number;
   };
 }
@@ -284,7 +288,7 @@ function summarizeItems(items: Item[], rangeDays = 30): OverviewSummary[] {
 }
 
 function defaultRoleFor(kind: string, summaries: OverviewSummary[]): string {
-  const pref = kind === 'gold' ? ['bar', 'base'] : kind === 'phone' ? ['new', 'used'] : ['default', 'new'];
+  const pref = kind === 'gold' ? ['base', 'bar'] : kind === 'phone' ? ['new', 'used'] : ['default', 'new'];
   for (const r of pref) {
     if (summaries.some((s) => (s.item.role || 'default') === r)) return r;
   }
@@ -369,8 +373,8 @@ async function createItemInternal(data: Record<string, any>): Promise<Item> {
     addPoint(item.id, Number(initPrice), undefined, initSource, data.initial_note || '创建时录入价格');
   }
   if (item.source_type === 'manual') return item;
-  // 若识别阶段刚拿到真实报价并已写入首点，不再立即重复抓一遍
-  if (initSource === 'real' && initPrice > 0) {
+  // 创建时已经带有价格（自动识别价或用户填写的到手价/券后价）就不再立即抓一遍覆盖它
+  if (initPrice && Number(initPrice) > 0) {
     saveNow();
     return mustState().items.find((i) => i.id === item.id) || item;
   }
@@ -582,8 +586,9 @@ async function backfillRealGoldInternal() {
     }
   });
 
-  // 2. 银行金条 4 个（t-goldream 365 天挂牌）
-  await poolMap(BANK_BAR_PRESETS, 3, async (preset) => {
+  // 2. 银行金条 4 个（优先金投网/同花顺长历史：建行/工行/中行约 2016 年至今、招行约 2025-06 至今；失败则回退 t-goldream 365 天）
+  let bankBarFailed = false;
+  await poolMap(BANK_BAR_PRESETS, 2, async (preset) => {
     try {
       let it = s.items.find((i) => i.product_id === pid && i.role === 'bar' && i.params?.section === preset.section);
       const params = { section: preset.section, brand: preset.short, source_label: preset.name, color: preset.color };
@@ -599,11 +604,20 @@ async function backfillRealGoldInternal() {
           role: 'bar',
         });
       }
-      const bars = await fetchTgdBars(preset.section, 365);
-      replaceNonManualDailyPoints(it.id, bars, `${preset.name} {date} 公开挂牌价（t-goldream 汇总）`);
+      let bars: [string, number][] = [];
+      let sourceLabel = 't-goldream 汇总';
+      if (preset.cngoldCode) {
+        try {
+          bars = await fetchCngoldBankBarHistory(preset.cngoldCode);
+          sourceLabel = '金投网/同花顺国内实物黄金行情';
+        } catch {}
+      }
+      if (!bars.length) bars = await fetchTgdBars(preset.section, 365);
+      replaceNonManualDailyPoints(it.id, bars, `${preset.name} {date} 公开挂牌价（${sourceLabel}）`);
       results.push(summaryOf(getItemOrThrow(it.id)));
       await saveNow();
     } catch (e: any) {
+      bankBarFailed = true;
       errors.push(`${preset.name}: ${e?.message || e}`);
     }
   });
@@ -651,6 +665,7 @@ async function backfillRealGoldInternal() {
 
   s.meta.firstBackfillDone = errors.length === 0;
   s.meta.firstBackfillAttempted = true;
+  if (!bankBarFailed) s.meta.barHistoryV2Done = true;
   await saveNow();
   notifyChanged();
   return { ok: errors.length === 0, items: results, errors };
@@ -781,6 +796,11 @@ export function initLocalEngine(): Promise<LocalState> {
       setTimeout(() => {
         runBackfillSingleFlight().catch(() => {});
       }, 300);
+    } else if (!state!.meta.barHistoryV2Done) {
+      // 老版本升级：后台自动补拉银行金条更长的历史日报价（不阻塞首页）
+      setTimeout(() => {
+        runBackfillSingleFlight().catch(() => {});
+      }, 1200);
     }
     return mustState();
   })().catch((e) => {
@@ -819,7 +839,13 @@ export const localApi = {
       const summaries = summarizeItems(s.items.filter((i) => i.product_id === p.id), rangeDays);
       const defRole = defaultRoleFor(p.kind, summaries);
       const primaryList = summaries.filter((s2) => (s2.item.role || 'default') === defRole);
-      const primary = primaryList.length ? primaryList[0] : null;
+      // 非黄金商品展示该角色下当前最低价（多链接比价时首页直接看到最低到手价）
+      const priced = primaryList
+        .filter((s2) => s2.latest?.price != null)
+        .sort((a, b) => (a.latest!.price as number) - (b.latest!.price as number));
+      const primary = p.kind === 'gold'
+        ? summaries.find((s2) => s2.item.role === 'bar') || primaryList[0] || null
+        : priced[0] || primaryList[0] || null;
       const roles: Record<string, any> = {};
       for (const r of ['new', 'used', 'bar', 'jewelry', 'base', 'default']) {
         const b = roleBrief(summaries, r);
@@ -1069,6 +1095,20 @@ export const localApi = {
       { key: 'manual', label: '纯手动记录（门店牌价/线下成交价）' },
     ],
   }),
+
+  goldIntraday: async (id: number) => {
+    await initLocalEngine();
+    const item = getItemOrThrow(id);
+    if (item.source_type !== 'gold_spot') throw new Error('仅基础金价品种支持当日分时行情');
+    return fetchGoldIntraday(item.source_ref || 'au9999');
+  },
+
+  goldCandles: async (id: number) => {
+    await initLocalEngine();
+    const item = getItemOrThrow(id);
+    if (item.source_type !== 'gold_spot') throw new Error('仅基础金价品种支持真实日K线');
+    return { candles: await fetchGoldDailyCandles(item.source_ref || 'au9999') };
+  },
 };
 
 export type LocalApiType = typeof localApi;

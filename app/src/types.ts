@@ -101,3 +101,39 @@ export interface ProductDetailResponse {
   default_role: string;
   summaries: OverviewSummary[];
 }
+
+export interface CandlePoint {
+  ts: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface GoldIntradayPoint {
+  ts: number;
+  time: string;
+  price: number;
+  avg: number;
+  volume: number;
+}
+
+export interface GoldQuote {
+  price: number;
+  open: number;
+  high: number;
+  low: number;
+  prevClose: number;
+  change: number;
+  changePct: number;
+  volume: number;
+  /** 毫秒时间戳 */
+  time: number;
+}
+
+export interface GoldIntradayResponse {
+  ref: string;
+  code: string;
+  points: GoldIntradayPoint[];
+  quote: GoldQuote | null;
+}

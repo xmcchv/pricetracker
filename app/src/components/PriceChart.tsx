@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { LayoutChangeEvent, PanResponder, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Defs, G, Line, LinearGradient, Path, Rect, Stop, Text as SvgText } from 'react-native-svg';
 import { theme } from '../theme';
 import { formatDateFull, formatPrice, formatTimeOnly } from '../utils';
+import type { CandlePoint } from '../types';
 
 export interface ChartSeries {
   label: string;
@@ -20,6 +21,99 @@ interface Props {
   targetPrice?: number | null;
   avgPrice?: number | null;
   decimals?: number;
+  /** 折线 / 日K蜡烛图（红涨绿跌） */
+  chartMode?: 'line' | 'kline';
+  /** 真实日K OHLC（如基础金价）；不传时按series每日点推算 */
+  candles?: CandlePoint[];
+}
+
+function localDayKey(ts: number): string {
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+/** 由折线点推算蜡烛：同一天多点为 开=首/收=末/高=最高/低=最低；单点为 开=前收/收=当日值 */
+function deriveCandles(points: { ts: number; value: number }[]): CandlePoint[] {
+  const out: CandlePoint[] = [];
+  let prevClose: number | null = null;
+  let i = 0;
+  while (i < points.length) {
+    const key = localDayKey(points[i].ts);
+    const vals: { ts: number; value: number }[] = [];
+    let j = i;
+    while (j < points.length && localDayKey(points[j].ts) === key) {
+      vals.push(points[j]);
+      j++;
+    }
+    const close = vals[vals.length - 1].value;
+    const open = vals.length > 1 ? vals[0].value : prevClose ?? close;
+    let high = Math.max(open, close);
+    let low = Math.min(open, close);
+    for (const v of vals) {
+      if (v.value > high) high = v.value;
+      if (v.value < low) low = v.value;
+    }
+    out.push({ ts: vals[vals.length - 1].ts, open, high, low, close });
+    prevClose = close;
+    i = j;
+  }
+  return out;
+}
+
+function mergeCandles(arr: CandlePoint[]): CandlePoint {
+  let high = -Infinity;
+  let low = Infinity;
+  for (const c of arr) {
+    if (c.high > high) high = c.high;
+    if (c.low < low) low = c.low;
+  }
+  return {
+    ts: arr[arr.length - 1].ts,
+    open: arr[0].open,
+    high,
+    low,
+    close: arr[arr.length - 1].close,
+  };
+}
+
+function groupCandles(list: CandlePoint[], keyOf: (ts: number) => string): CandlePoint[] {
+  const buckets: CandlePoint[][] = [];
+  let curKey = '';
+  for (const c of list) {
+    const k = keyOf(c.ts);
+    if (k !== curKey) {
+      buckets.push([c]);
+      curKey = k;
+    } else {
+      buckets[buckets.length - 1].push(c);
+    }
+  }
+  return buckets.map(mergeCandles);
+}
+
+/** 蜡烛过多时自动合并：日 -> 周 -> 月 -> 等分桶，保证红绿块清晰可辨 */
+function aggregateCandles(list: CandlePoint[], maxBars = 120): CandlePoint[] {
+  if (list.length <= maxBars) return list;
+  const weekKey = (ts: number) => {
+    const d = new Date(ts * 1000);
+    const dow = (d.getDay() + 6) % 7;
+    const mon = new Date(d.getFullYear(), d.getMonth(), d.getDate() - dow);
+    return `${mon.getFullYear()}-${mon.getMonth()}-${mon.getDate()}`;
+  };
+  const monthKey = (ts: number) => {
+    const d = new Date(ts * 1000);
+    return `${d.getFullYear()}-${d.getMonth()}`;
+  };
+  const byWeek = groupCandles(list, weekKey);
+  if (byWeek.length <= maxBars) return byWeek;
+  const byMonth = groupCandles(list, monthKey);
+  if (byMonth.length <= maxBars) return byMonth;
+  const step = Math.ceil(byMonth.length / maxBars);
+  const out: CandlePoint[] = [];
+  for (let i = 0; i < byMonth.length; i += step) {
+    out.push(mergeCandles(byMonth.slice(i, i + step)));
+  }
+  return out;
 }
 
 export default function PriceChart({
@@ -31,9 +125,15 @@ export default function PriceChart({
   targetPrice,
   avgPrice,
   decimals,
+  chartMode = 'line',
+  candles,
 }: Props) {
   const [width, setWidth] = useState(340);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    setActiveIndex(null);
+  }, [chartMode]);
 
   const padLeft = 52;
   const padRight = 12;
@@ -41,6 +141,19 @@ export default function PriceChart({
   const padBottom = 32;
   const plotW = Math.max(width - padLeft - padRight, 10);
   const plotH = Math.max(height - padTop - padBottom, 10);
+
+  const primary = series[0];
+  const isKline = chartMode === 'kline';
+
+  const klineData = useMemo(() => {
+    if (!isKline) return [] as CandlePoint[];
+    let base: CandlePoint[] = [];
+    if (candles && candles.length) {
+      base = candles.filter((c) => c.close > 0 && c.high > 0 && c.low > 0 && c.open > 0);
+    }
+    if (!base.length && primary?.points?.length) base = deriveCandles(primary.points);
+    return aggregateCandles(base, 120);
+  }, [isKline, candles, primary]);
 
   const { minVal, maxVal, tsMin, tsMax, hasData } = useMemo(() => {
     let minV = Infinity;
@@ -55,11 +168,17 @@ export default function PriceChart({
         if (p.ts > tMax) tMax = p.ts;
       }
     }
+    for (const c of klineData) {
+      if (c.low < minV) minV = c.low;
+      if (c.high > maxV) maxV = c.high;
+      if (c.ts < tMin) tMin = c.ts;
+      if (c.ts > tMax) tMax = c.ts;
+    }
     if (targetPrice != null && targetPrice > 0) {
       minV = Math.min(minV, targetPrice);
       maxV = Math.max(maxV, targetPrice);
     }
-    const hasPoints = series.some((s) => s.points.length > 0);
+    const hasPoints = isKline ? klineData.length > 0 : series.some((s) => s.points.length > 0);
     const safeTMin = Number.isFinite(tMin) ? tMin : Math.floor(Date.now() / 1000) - 86400;
     if (!Number.isFinite(minV)) return { minVal: 0, maxVal: 1, tsMin: safeTMin, tsMax: safeTMin + 86400, hasData: false };
     const span = maxV - minV || Math.max(Math.abs(maxV) * 0.02, 1);
@@ -70,17 +189,20 @@ export default function PriceChart({
       tsMax: tMax > tMin ? tMax : safeTMin + 86400,
       hasData: hasPoints,
     };
-  }, [series, targetPrice]);
+  }, [series, targetPrice, klineData, isKline]);
 
   const xOf = (ts: number) => padLeft + ((ts - tsMin) / (tsMax - tsMin)) * plotW;
   const yOf = (v: number) => padTop + (1 - (v - minVal) / (maxVal - minVal)) * plotH;
 
-  const primary = series[0];
   const primaryIdx =
     activeIndex !== null && primary && primary.points.length > 0
       ? Math.max(0, Math.min(primary.points.length - 1, activeIndex))
       : null;
-  const activePoint = primary && primaryIdx !== null ? primary.points[primaryIdx] : null;
+  const activePoint = !isKline && primary && primaryIdx !== null ? primary.points[primaryIdx] : null;
+  const activeCandle =
+    isKline && activeIndex !== null && klineData.length > 0
+      ? klineData[Math.max(0, Math.min(klineData.length - 1, activeIndex))]
+      : null;
 
   // 为每条曲线找距离当前触摸时间点最近的点（多曲线时间戳不完全对齐时也能对齐）
   const activePerSeries = useMemo(() => {
@@ -109,10 +231,26 @@ export default function PriceChart({
         onPanResponderRelease: () => setTimeout(() => setActiveIndex(null), 1200),
         onPanResponderTerminate: () => setActiveIndex(null),
       }),
-    [width, tsMin, tsMax, series]
+    [width, tsMin, tsMax, series, isKline, klineData]
   );
 
   function handleTouch(x: number) {
+    if (isKline) {
+      if (!klineData.length) return;
+      const ratio = Math.max(0, Math.min(1, (x - padLeft) / plotW));
+      const targetTs = tsMin + ratio * (tsMax - tsMin);
+      let best = 0;
+      let bestDist = Infinity;
+      klineData.forEach((p, i) => {
+        const d = Math.abs(p.ts - targetTs);
+        if (d < bestDist) {
+          bestDist = d;
+          best = i;
+        }
+      });
+      setActiveIndex(best);
+      return;
+    }
     if (!primary || primary.points.length === 0) return;
     const ratio = Math.max(0, Math.min(1, (x - padLeft) / plotW));
     const targetTs = tsMin + ratio * (tsMax - tsMin);
@@ -139,6 +277,7 @@ export default function PriceChart({
   // 年份分界线（每年 1 月 1 日）与起始年份标签
   const yearMarkers = useMemo(() => {
     if (!hasData) return { boundaries: [] as { ts: number; year: number; x: number }[], startYear: '' };
+    if (tsMax - tsMin < 30 * 86400) return { boundaries: [], startYear: '' };
     const t0 = new Date(tsMin * 1000);
     const t1 = new Date(tsMax * 1000);
     const boundaries: { ts: number; year: number; x: number }[] = [];
@@ -151,20 +290,22 @@ export default function PriceChart({
     return { boundaries, startYear };
   }, [hasData, tsMin, tsMax, plotW]);
 
-  // 横轴刻度：与竖向网格线对齐，长周期显示 YYYY/MM，跨年短周期显示 YYYY/M/D，其余显示 M/D
+  // 横轴刻度：分时显示 HH:mm；长周期显示 YYYY/MM，跨年短周期显示 YYYY/M/D，其余显示 M/D
   const xTicks = useMemo(() => {
     if (!hasData) return [] as { ts: number; x: number; label: string; anchor: 'start' | 'middle' | 'end' }[];
     const spanDays = (tsMax - tsMin) / 86400;
+    const intraday = spanDays < 1.5;
     const sameYear = new Date(tsMin * 1000).getFullYear() === new Date(tsMax * 1000).getFullYear();
     const useFullYear = !sameYear || spanDays > 150;
     const labelOf = (ts: number) => {
       const d = new Date(ts * 1000);
+      if (intraday) return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
       if (spanDays >= 150) return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}`;
       if (!sameYear) return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
       return `${d.getMonth() + 1}/${d.getDate()}`;
     };
-    const edgeGap = useFullYear ? 66 : 46;
-    const midGap = useFullYear ? 62 : 46;
+    const edgeGap = intraday ? 38 : useFullYear ? 66 : 46;
+    const midGap = intraday ? 50 : useFullYear ? 62 : 46;
 
     const leftX = padLeft;
     const rightX = width - padRight;
@@ -189,8 +330,9 @@ export default function PriceChart({
         }
       }
     } else {
-      for (let i = 1; i < 6; i++) {
-        candidates.push(tsMin + ((tsMax - tsMin) * i) / 6);
+      const n = intraday ? 4 : 5;
+      for (let i = 1; i < n; i++) {
+        candidates.push(tsMin + ((tsMax - tsMin) * i) / n);
       }
     }
 
@@ -211,11 +353,28 @@ export default function PriceChart({
     return pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.ts).toFixed(1)},${yOf(p.value).toFixed(1)}`).join(' ');
   }
 
+  const candleWidth = Math.max(1.6, Math.min(12, (plotW / Math.max(1, klineData.length)) * 0.62));
+
   return (
     <View style={{ width: '100%' }} onLayout={onLayout}>
       {/* 触摸提示框区域 */}
       <View style={styles.tooltipBar}>
-        {activePoint ? (
+        {activeCandle ? (
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <Text style={styles.tooltipDate}>{formatDateFull(activeCandle.ts)}</Text>
+            <Text style={[styles.tooltipVal, { color: theme.subtext }]}>开 {formatPrice(activeCandle.open, dec)}</Text>
+            <Text style={[styles.tooltipVal, { color: theme.up }]}>高 {formatPrice(activeCandle.high, dec)}</Text>
+            <Text style={[styles.tooltipVal, { color: theme.down }]}>低 {formatPrice(activeCandle.low, dec)}</Text>
+            <Text
+              style={[
+                styles.tooltipVal,
+                { color: activeCandle.close >= activeCandle.open ? theme.up : theme.down },
+              ]}
+            >
+              收 {formatPrice(activeCandle.close, dec)}
+            </Text>
+          </View>
+        ) : activePoint ? (
           <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
             <Text style={styles.tooltipDate}>
               {formatDateFull(activePoint.ts)} {formatTimeOnly(activePoint.ts)}
@@ -304,7 +463,7 @@ export default function PriceChart({
           ))}
 
           {/* 区间均价虚线 */}
-          {avgPrice != null && avgPrice >= minVal && avgPrice <= maxVal && (
+          {!isKline && avgPrice != null && avgPrice >= minVal && avgPrice <= maxVal && (
             <G>
               <Line
                 x1={padLeft}
@@ -336,33 +495,56 @@ export default function PriceChart({
             </G>
           )}
 
-          {/* 面积填充（单系列时） */}
-          {series.length === 1 && showGradient && hasData && primary.points.length > 1 && (
-            <Path
-              d={`${buildPath(primary.points)} L${xOf(primary.points[primary.points.length - 1].ts).toFixed(1)},${(
-                padTop + plotH
-              ).toFixed(1)} L${xOf(primary.points[0].ts).toFixed(1)},${(padTop + plotH).toFixed(1)} Z`}
-              fill="url(#grad0)"
-            />
+          {/* 折线模式 */}
+          {!isKline && (
+            <>
+              {/* 面积填充（单系列时） */}
+              {series.length === 1 && showGradient && hasData && primary && primary.points.length > 1 && (
+                <Path
+                  d={`${buildPath(primary.points)} L${xOf(primary.points[primary.points.length - 1].ts).toFixed(1)},${(
+                    padTop + plotH
+                  ).toFixed(1)} L${xOf(primary.points[0].ts).toFixed(1)},${(padTop + plotH).toFixed(1)} Z`}
+                  fill="url(#grad0)"
+                />
+              )}
+
+              {/* 折线 */}
+              {series.map((s, idx) =>
+                s.points.length > 1 ? (
+                  <Path
+                    key={s.label + idx}
+                    d={buildPath(s.points)}
+                    fill="none"
+                    stroke={s.color}
+                    strokeWidth={series.length > 1 ? 2 : 2.3}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                    strokeDasharray={s.dashed ? '5 4' : undefined}
+                  />
+                ) : s.points.length === 1 ? (
+                  <Circle key={s.label + idx} cx={xOf(s.points[0].ts)} cy={yOf(s.points[0].value)} r={4} fill={s.color} />
+                ) : null
+              )}
+            </>
           )}
 
-          {/* 折线 */}
-          {series.map((s, idx) =>
-            s.points.length > 1 ? (
-              <Path
-                key={s.label + idx}
-                d={buildPath(s.points)}
-                fill="none"
-                stroke={s.color}
-                strokeWidth={series.length > 1 ? 2 : 2.3}
-                strokeLinejoin="round"
-                strokeLinecap="round"
-                strokeDasharray={s.dashed ? '5 4' : undefined}
-              />
-            ) : s.points.length === 1 ? (
-              <Circle key={s.label + idx} cx={xOf(s.points[0].ts)} cy={yOf(s.points[0].value)} r={4} fill={s.color} />
-            ) : null
-          )}
+          {/* K线模式：红涨绿跌蜡烛 */}
+          {isKline &&
+            klineData.map((c, idx) => {
+              const up = c.close > c.open;
+              const down = c.close < c.open;
+              const color = up ? theme.up : down ? theme.down : theme.flat;
+              const x = xOf(c.ts);
+              const bodyTop = yOf(Math.max(c.open, c.close));
+              const bodyBot = yOf(Math.min(c.open, c.close));
+              const bodyH = Math.max(1.4, bodyBot - bodyTop);
+              return (
+                <G key={`k-${idx}`}>
+                  <Line x1={x} x2={x} y1={yOf(c.high)} y2={yOf(c.low)} stroke={color} strokeWidth={1} />
+                  <Rect x={x - candleWidth / 2} y={bodyTop} width={candleWidth} height={bodyH} fill={color} rx={candleWidth > 3 ? 1 : 0} />
+                </G>
+              );
+            })}
 
           {/* 十字线与数据点 */}
           {activePoint && (
@@ -385,6 +567,30 @@ export default function PriceChart({
               )}
             </G>
           )}
+          {activeCandle && (
+            <G>
+              <Line
+                x1={xOf(activeCandle.ts)}
+                x2={xOf(activeCandle.ts)}
+                y1={padTop}
+                y2={padTop + plotH}
+                stroke={theme.primary}
+                strokeWidth={1}
+                opacity={0.5}
+              />
+              <Line
+                x1={padLeft}
+                x2={width - padRight}
+                y1={yOf(activeCandle.close)}
+                y2={yOf(activeCandle.close)}
+                stroke={theme.primary}
+                strokeWidth={1}
+                strokeDasharray="3 3"
+                opacity={0.45}
+              />
+            </G>
+          )}
+
           {/* X轴时间刻度（在绘图区内底部，与竖线严格对齐） */}
           {hasData ? (
             xTicks.map((t, i) => (
@@ -418,19 +624,25 @@ export default function PriceChart({
             { top: 34, bottom: padBottom, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center' },
           ]}
         >
-          <Text style={styles.hintText}>暂无真实价格记录，可点击下方「录入价格」添加</Text>
+          <Text style={styles.hintText}>{isKline ? '暂无可绘制的K线数据' : '暂无真实价格记录，可点击下方「录入价格」添加'}</Text>
         </View>
       )}
       {unit ? (
         <View style={styles.legendRow}>
-          {series.map((s, i) => (
-            <View key={i} style={styles.legendItem}>
-              <View style={[styles.legendDot, { backgroundColor: s.color }]} />
-              <Text style={styles.legendText} numberOfLines={1}>
-                {s.label}（{unit}）
-              </Text>
+          {isKline ? (
+            <View style={styles.legendItem}>
+              <Text style={styles.legendText}>日K线：红涨绿跌（{unit}）</Text>
             </View>
-          ))}
+          ) : (
+            series.map((s, i) => (
+              <View key={i} style={styles.legendItem}>
+                <View style={[styles.legendDot, { backgroundColor: s.color }]} />
+                <Text style={styles.legendText} numberOfLines={1}>
+                  {s.label}（{unit}）
+                </Text>
+              </View>
+            ))
+          )}
         </View>
       ) : null}
     </View>

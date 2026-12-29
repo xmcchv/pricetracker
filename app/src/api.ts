@@ -114,6 +114,10 @@ const remoteApi = {
       body: JSON.stringify({ input }),
     }),
   presets: () => request<any>('/api/presets'),
+  goldIntraday: (id: number) =>
+    request<import('./types').GoldIntradayResponse>(`/api/items/${id}/gold-intraday`),
+  goldCandles: (id: number) =>
+    request<{ candles: import('./types').CandlePoint[] }>(`/api/items/${id}/gold-candles`),
 };
 
 export function isLocalEngineEnabled() {

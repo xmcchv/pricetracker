@@ -2,12 +2,15 @@
   "expo": {
     "name": "价格跟踪",
     "slug": "price-tracker",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "scheme": "pricetracker",
     "userInterfaceStyle": "light",
     "backgroundColor": "#F4F6FA",
     "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
       "backgroundColor": "#F4F6FA"
     },
     "ios": {
@@ -21,14 +24,16 @@
     },
     "android": {
       "package": "com.xmcchv.pricetracker",
-      "versionCode": 3,
+      "versionCode": 4,
       "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#1B2A4A"
       },
       "usesCleartextTraffic": true
     },
     "web": {
-      "bundler": "metro"
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png"
     },
     "plugins": [
       "expo-status-bar",
