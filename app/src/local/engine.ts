@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Item, OverviewSummary, PricePoint, Product, ProductKind, Stats } from '../types';
+import { CandlePoint, Item, OverviewSummary, PricePoint, Product, ProductKind, Stats } from '../types';
 import {
   BANK_BAR_PRESETS,
   JEWELRY_BRAND_PRESETS,
@@ -20,6 +20,7 @@ import {
 } from './collectors';
 
 const STORAGE_KEY = 'pricetracker_local_db_v1';
+const POINT_KEY_PREFIX = 'pricetracker_points_v1:';
 const INTERVAL_MIN = 30;
 
 interface StoredPoint extends PricePoint {
@@ -44,14 +45,22 @@ interface LocalState {
 export interface KVStorage {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
+  removeItem?(key: string): Promise<void>;
 }
 
 let storageImpl: KVStorage = AsyncStorage;
+
 export function __setStorageForTest(s: KVStorage) {
   storageImpl = s;
   state = null;
   initPromise = null;
   lastSaveTimer = null;
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = null;
+  saveChain = Promise.resolve();
+  headerDirty = false;
+  pendingPointIds.clear();
+  pendingRemovedPointIds.clear();
 }
 
 let state: LocalState | null = null;
@@ -59,6 +68,9 @@ let initPromise: Promise<LocalState> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let saveChain: Promise<void> = Promise.resolve();
+let headerDirty = false;
+const pendingPointIds = new Set<string>();
+const pendingRemovedPointIds = new Set<string>();
 let backfillPromise: Promise<{ ok: boolean; items: any[]; errors: string[] }> | null = null;
 let refreshAllPromise: Promise<{ ok_count: number; total: number; results: any[] }> | null = null;
 let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
@@ -99,20 +111,94 @@ function mustState(): LocalState {
   return state;
 }
 
-function markDirty() {
+function scheduleSave() {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveNow().catch(() => {});
   }, 200);
 }
 
+function markDirty() {
+  headerDirty = true;
+  scheduleSave();
+}
+
+/** 只标记某个价格项的点数据需要落盘，避免每次刷新都重写整个数据库 */
+function markPointsDirty(itemId: number) {
+  pendingPointIds.add(String(itemId));
+  scheduleSave();
+}
+
+function queueRemovePoints(itemIds: number[]) {
+  for (const id of itemIds) {
+    const key = String(id);
+    pendingRemovedPointIds.add(key);
+    pendingPointIds.delete(key);
+  }
+}
+
+function pointKey(itemId: string | number) {
+  return `${POINT_KEY_PREFIX}${itemId}`;
+}
+
+function serializeHeader(s: LocalState): string {
+  const { points, ...rest } = s;
+  return JSON.stringify(rest);
+}
+
+/**
+ * 分片持久化：
+ * - 主 key（STORAGE_KEY）只存商品/价格项/序号/元数据等小数据；
+ * - 每个价格项的历史点单独存到 POINT_KEY_PREFIX + itemId，避免 Android AsyncStorage 单条 ~2MB 限制，
+ *   也避免新增一个价格点就全量重写全部历史。
+ */
 function saveNow(): Promise<void> {
   if (!state) return Promise.resolve();
-  const snapshot = JSON.stringify(state);
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (!headerDirty && pendingPointIds.size === 0 && pendingRemovedPointIds.size === 0) return saveChain;
+
+  const headerSnapshot = headerDirty ? serializeHeader(state) : null;
+  const pointIds = Array.from(pendingPointIds);
+  const removedIds = Array.from(pendingRemovedPointIds);
+  const pointSnapshots: [string, string][] = pointIds.map((id) => [pointKey(id), JSON.stringify(state!.points[id] || [])]);
+  const removedKeys = removedIds.map((id) => pointKey(id));
+
+  headerDirty = false;
+  pendingPointIds.clear();
+  pendingRemovedPointIds.clear();
+
   saveChain = saveChain
-    .then(() => storageImpl.setItem(STORAGE_KEY, snapshot))
-    .catch(() => {});
+    .then(async () => {
+      // 先写价格点分片、清理已删除分片，最后再提交主数据头：
+      // 旧库迁移过程中即使中途被杀，重开仍能基于旧主 key 重新迁移，不会先丢历史点
+      for (const [k, v] of pointSnapshots) await storageImpl.setItem(k, v);
+      for (const k of removedKeys) {
+        if (storageImpl.removeItem) await storageImpl.removeItem(k);
+        else await storageImpl.setItem(k, '[]');
+      }
+      if (headerSnapshot !== null) await storageImpl.setItem(STORAGE_KEY, headerSnapshot);
+    })
+    .catch(() => {
+      // 写入失败时把标记放回队列，下次保存重试
+      if (headerSnapshot !== null) headerDirty = true;
+      for (const id of pointIds) pendingPointIds.add(id);
+      for (const id of removedIds) pendingRemovedPointIds.add(id);
+    });
   return saveChain;
+}
+
+async function loadPointsForItem(itemId: number): Promise<StoredPoint[]> {
+  try {
+    const raw = await storageImpl.getItem(pointKey(itemId));
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? (arr as StoredPoint[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 // ======================== 统计函数（与后端 stats.py 一致） ========================
@@ -190,6 +276,38 @@ function dailyCloseSeries(points: StoredPoint[]) {
     .map((d) => ({ day: d, price: byDay[d].price, ts: byDay[d].ts, source: byDay[d].source }));
 }
 
+/** 由原始价格点按自然日聚合出未降采样的日K（单日多点为 开=首/收=末/高=最高/低=最低；单点为 开=前收） */
+function buildDailyCandles(points: StoredPoint[]): CandlePoint[] {
+  const byDay: Record<string, StoredPoint[]> = {};
+  for (const p of points) {
+    const key = localDayStr(p.ts);
+    if (!byDay[key]) byDay[key] = [];
+    byDay[key].push(p);
+  }
+  const out: CandlePoint[] = [];
+  let prevClose: number | null = null;
+  for (const day of Object.keys(byDay).sort()) {
+    const arr = byDay[day].slice().sort((a, b) => a.ts - b.ts || a.id - b.id);
+    const close = arr[arr.length - 1].price;
+    const open = arr.length > 1 ? arr[0].price : prevClose ?? close;
+    let high = Math.max(open, close);
+    let low = Math.min(open, close);
+    for (const p of arr) {
+      if (p.price > high) high = p.price;
+      if (p.price < low) low = p.price;
+    }
+    out.push({
+      ts: arr[arr.length - 1].ts,
+      open: r2(open),
+      high: r2(high),
+      low: r2(low),
+      close: r2(close),
+    });
+    prevClose = close;
+  }
+  return out;
+}
+
 function getPoints(itemId: number, days?: number): StoredPoint[] {
   const s = mustState();
   const all = (s.points[String(itemId)] || []).filter((p) => p.source !== 'demo' && p.source !== 'estimate');
@@ -222,7 +340,7 @@ function addPoint(itemId: number, price: number, ts?: number, source = 'real', n
     note,
   };
   insertSorted(s.points[key], pt);
-  markDirty();
+  markPointsDirty(itemId);
   return pt;
 }
 
@@ -241,7 +359,7 @@ function replaceNonManualDailyPoints(itemId: number, daily: [string, number][], 
   rows.sort((a, b) => a.ts - b.ts || a.id - b.id);
   const merged = manual.concat(rows).sort((a, b) => a.ts - b.ts || a.id - b.id);
   s.points[key] = merged;
-  markDirty();
+  markPointsDirty(itemId);
 }
 
 function upsertDailyRealPoint(itemId: number, dayStr: string, price: number, note: string) {
@@ -259,7 +377,7 @@ function upsertDailyRealPoint(itemId: number, dayStr: string, price: number, not
   });
   rest.sort((a, b) => a.ts - b.ts || a.id - b.id);
   s.points[key] = rest;
-  markDirty();
+  markPointsDirty(itemId);
 }
 
 // ======================== 数据 CRUD 与商品聚合 ========================
@@ -293,7 +411,7 @@ function defaultRoleFor(kind: string, summaries: OverviewSummary[]): string {
     if (summaries.some((s) => (s.item.role || 'default') === r)) return r;
   }
   if (summaries.length) return summaries[0].item.role || 'default';
-  return kind === 'gold' ? 'bar' : kind === 'phone' ? 'new' : 'default';
+  return kind === 'gold' ? 'base' : kind === 'phone' ? 'new' : 'default';
 }
 
 function roleBrief(summaries: OverviewSummary[], role: string) {
@@ -375,7 +493,7 @@ async function createItemInternal(data: Record<string, any>): Promise<Item> {
   if (item.source_type === 'manual') return item;
   // 创建时已经带有价格（自动识别价或用户填写的到手价/券后价）就不再立即抓一遍覆盖它
   if (initPrice && Number(initPrice) > 0) {
-    saveNow();
+    await saveNow();
     return mustState().items.find((i) => i.id === item.id) || item;
   }
   await doRefreshItem(item.id);
@@ -666,6 +784,7 @@ async function backfillRealGoldInternal() {
   s.meta.firstBackfillDone = errors.length === 0;
   s.meta.firstBackfillAttempted = true;
   if (!bankBarFailed) s.meta.barHistoryV2Done = true;
+  markDirty();
   await saveNow();
   notifyChanged();
   return { ok: errors.length === 0, items: results, errors };
@@ -771,7 +890,25 @@ export function initLocalEngine(): Promise<LocalState> {
         const raw = await storageImpl.getItem(STORAGE_KEY);
         if (raw) {
           const parsed = JSON.parse(raw);
-          if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) state = parsed as LocalState;
+          if (parsed && parsed.version === 1 && Array.isArray(parsed.items)) {
+            if (parsed.points && typeof parsed.points === 'object') {
+              // 旧版单 key 全量数据库 → 自动迁移为「主数据 + 每价格项独立点数据」分片存储
+              state = parsed as LocalState;
+              for (const it of state.items) {
+                if (!Array.isArray(state.points[String(it.id)])) state.points[String(it.id)] = [];
+                pendingPointIds.add(String(it.id));
+              }
+              headerDirty = true;
+              await saveNow();
+            } else {
+              // 已迁移的分片格式：按 items 列表加载各自的价格点
+              const header = parsed as Omit<LocalState, 'points'>;
+              const loaded = await Promise.all(
+                header.items.map(async (it) => [String(it.id), await loadPointsForItem(it.id)] as const)
+              );
+              state = { ...(header as LocalState), points: Object.fromEntries(loaded) };
+            }
+          }
         }
       } catch {}
       if (!state) {
@@ -888,7 +1025,7 @@ export const localApi = {
     for (const itIn of body.items || []) {
       items.push(await createItemInternal({ ...itIn, product_id: product.id }));
     }
-    saveNow();
+    await saveNow();
     return { product, items };
   },
 
@@ -899,7 +1036,8 @@ export const localApi = {
     if (!p) throw new Error('商品不存在');
     if (body.name !== undefined) p.name = String(body.name).trim() || p.name;
     if (body.kind !== undefined) p.kind = body.kind;
-    saveNow();
+    markDirty();
+    await saveNow();
     return p;
   },
 
@@ -907,10 +1045,12 @@ export const localApi = {
     await initLocalEngine();
     const s = mustState();
     const itemIds = s.items.filter((i) => i.product_id === id).map((i) => i.id);
+    queueRemovePoints(itemIds);
     for (const iid of itemIds) delete s.points[String(iid)];
     s.items = s.items.filter((i) => i.product_id !== id);
     s.products = s.products.filter((p) => p.id !== id);
-    saveNow();
+    markDirty();
+    await saveNow();
     return { ok: true };
   },
 
@@ -947,7 +1087,7 @@ export const localApi = {
       const spot = au ? latestPoint(au.id) : null;
       if (spot && latest) premium_ratio = r2((latest.price / spot.price - 1) * 100);
     }
-    return { item, stats: st, premium_ratio, series, recent };
+    return { item, stats: st, premium_ratio, series, recent, candles: buildDailyCandles(pts) };
   },
 
   createItem: async (body: Record<string, any>) => {
@@ -964,16 +1104,12 @@ export const localApi = {
   deleteItem: async (id: number) => {
     await initLocalEngine();
     const s = mustState();
-    const it = s.items.find((i) => i.id === id);
+    queueRemovePoints([id]);
     s.items = s.items.filter((i) => i.id !== id);
     delete s.points[String(id)];
-    if (it && it.product_id) {
-      const p = s.products.find((x) => x.id === it.product_id);
-      if (p && p.kind !== 'gold' && !s.items.some((i) => i.product_id === p.id)) {
-        s.products = s.products.filter((x) => x.id !== p.id);
-      }
-    }
-    saveNow();
+    // 删除最后一个价格项时保留商品本体（用户可在比价列表继续添加链接，避免误删整个商品）
+    markDirty();
+    await saveNow();
     return { ok: true };
   },
 
@@ -988,7 +1124,7 @@ export const localApi = {
     const price = Number(body.price);
     if (!Number.isFinite(price) || price <= 0) throw new Error('价格必须大于 0');
     const pt = addPoint(id, price, body.ts, 'manual', body.note || '手动录入');
-    saveNow();
+    await saveNow();
     return { id: pt.id, price: pt.price, ts: pt.ts, source: pt.source, note: pt.note };
   },
 
@@ -1024,7 +1160,7 @@ export const localApi = {
         errors.push(`${line}: ${e?.message || e}`);
       }
     }
-    saveNow();
+    await saveNow();
     return { count, errors };
   },
 

@@ -89,6 +89,10 @@ export default function AddItemScreen({ editId, addTo }: Props) {
   const [resolving, setResolving] = useState(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // 多链接比价价格项：编辑时同步店铺名与原链接
+  const [editIsLink, setEditIsLink] = useState(false);
+  const [editLinkShop, setEditLinkShop] = useState('');
+  const [editLinkUrl, setEditLinkUrl] = useState('');
 
   // 编辑模式初始化
   useEffect(() => {
@@ -110,6 +114,9 @@ export default function AddItemScreen({ editId, addTo }: Props) {
         setCondition(it.params?.condition || '95新');
         setXianyuApi(it.params?.xianyu_api_url || '');
         setGoldManualMode(it.source_type === 'manual' && (it.category === 'gold_bar' || it.category === 'gold_jewelry'));
+        setEditIsLink(Boolean(it.params?.platform || it.params?.shop || it.params?.url));
+        setEditLinkShop(it.params?.shop || '');
+        setEditLinkUrl(it.params?.url || '');
         setTaobaoMeta(
           it.source_type === 'taobao'
             ? {
@@ -272,17 +279,29 @@ export default function AddItemScreen({ editId, addTo }: Props) {
     try {
       if (editId) {
         // 编辑已有价格项
-        if (!itemName.trim()) throw new Error('请填写名称');
+        const shop = editLinkShop.trim();
+        const linkUrl = editLinkUrl.trim();
+        const finalName = editIsLink ? shop || itemName.trim() : itemName.trim();
+        if (!finalName) throw new Error(editIsLink ? '请填写店铺 / 渠道名称' : '请填写名称');
         const params: Record<string, any> = { note: note.trim() };
+        if (editIsLink) {
+          params.shop = shop || undefined;
+          params.url = linkUrl || undefined;
+        }
         if (sourceType === 'manual') {
           const ip = parseFloat(initialPrice);
           if (ip > 0) params.manual_price = ip;
         }
         const body: Record<string, any> = {
-          name: itemName.trim(),
+          name: finalName,
           unit: unit.trim() || '元',
           source_type: sourceType,
-          source_ref: sourceType === 'gold_spot' ? baseGold : sourceRef.trim(),
+          source_ref:
+            sourceType === 'gold_spot'
+              ? baseGold
+              : editIsLink && linkUrl && (sourceType === 'manual' || sourceType === 'url')
+                ? linkUrl
+                : sourceRef.trim(),
           target_price: targetPrice.trim() ? parseFloat(targetPrice) : null,
           params,
         };
@@ -811,10 +830,37 @@ export default function AddItemScreen({ editId, addTo }: Props) {
           ) : (
             /* 编辑已有价格项 */
             <>
-              <Field label="名称">
-                <TextInput value={itemName} onChangeText={setItemName} style={styles.input} />
-              </Field>
-              {(sourceType === 'jd' || sourceType === 'taobao') && renderPlatformLinkField()}
+              {editIsLink ? (
+                <>
+                  <Field label="店铺 / 渠道名称">
+                    <TextInput
+                      value={editLinkShop}
+                      onChangeText={setEditLinkShop}
+                      placeholder="如：京东自营 / 天猫官方旗舰店"
+                      style={styles.input}
+                    />
+                  </Field>
+                  <Field label="原链接 URL（用于比价列表「打开」跳转）">
+                    <TextInput
+                      value={editLinkUrl}
+                      onChangeText={setEditLinkUrl}
+                      autoCapitalize="none"
+                      placeholder="https://..."
+                      style={styles.input}
+                    />
+                  </Field>
+                  {(sourceType === 'jd' || sourceType === 'taobao') && (
+                    <Text style={[styles.muted, { marginBottom: 6 }]}>
+                      京东/淘宝自动抓价仍按已识别的 SKU / 商品 ID 执行，修改链接只影响「打开」跳转地址。
+                    </Text>
+                  )}
+                </>
+              ) : (
+                <Field label="名称">
+                  <TextInput value={itemName} onChangeText={setItemName} style={styles.input} />
+                </Field>
+              )}
+              {(sourceType === 'jd' || sourceType === 'taobao') && !editIsLink && renderPlatformLinkField()}
               {(sourceType === 'xianyu') && (
                 <>
                   <Field label="成色">

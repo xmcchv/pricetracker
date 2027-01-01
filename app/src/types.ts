@@ -57,6 +57,8 @@ export interface HistoryResponse {
   premium_ratio: number | null;
   series: PricePoint[];
   recent: PricePoint[];
+  /** 未降采样的日K（本地引擎提供；后端兼容可选） */
+  candles?: CandlePoint[];
 }
 
 export interface CompareSeries {

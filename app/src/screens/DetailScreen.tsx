@@ -443,7 +443,7 @@ export default function DetailScreen({
             decimals={dec}
             height={240}
             chartMode={chartMode}
-            candles={isGoldSpot ? visibleCandles : undefined}
+            candles={isGoldSpot ? visibleCandles || data.candles : data.candles}
           />
           {chartMode === 'kline' && isGoldSpot && candlesLoading && !visibleCandles && (
             <Text style={styles.klineNote}>正在加载真实日K数据…</Text>
@@ -452,7 +452,7 @@ export default function DetailScreen({
             {chartMode === 'kline'
               ? isGoldSpot
                 ? '日K线：真实开盘/最高/最低/收盘价（红涨绿跌）；K线过多时自动合并为周/月'
-                : '日K线：按每日收盘价推算（开盘=前收，高低=当日极值，红涨绿跌）；K线过多时自动合并为周/月'
+                : '日K线：按每日真实记录推算（开盘=前收，高低=当日记录极值，红涨绿跌）；K线过多时自动合并为周/月'
               : '真实记录'}
           </Text>
           <View style={styles.minMaxRow}>
