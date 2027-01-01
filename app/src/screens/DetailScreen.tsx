@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Modal,
   RefreshControl,
   ScrollView,
@@ -12,12 +13,17 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { api } from '../api';
 import PriceChart from '../components/PriceChart';
 import { CATEGORY_BADGE_COLORS, CATEGORY_LABELS, theme } from '../theme';
 import { CandlePoint, GoldIntradayResponse, HistoryResponse } from '../types';
-import { formatDateShort, formatDateTime, formatPrice, formatSigned, formatTimeOnly, sourceLabel, trendColor } from '../utils';
+import { formatDateFull, formatDateTime, formatPrice, formatSigned, formatTimeOnly, sourceLabel, trendColor } from '../utils';
+import { isGoldMarketOpen } from '../local/collectors';
 import { useStore } from '../store';
+
+const RANGE_STORAGE_KEY = 'pricetracker_chart_range_v1';
+const CHART_MODE_STORAGE_KEY = 'pricetracker_chart_mode_v1';
 
 const RANGES = [
   { label: '7天', days: 7 },
@@ -25,6 +31,8 @@ const RANGES = [
   { label: '90天', days: 90 },
   { label: '半年', days: 180 },
   { label: '一年', days: 365 },
+  { label: '3年', days: 1095 },
+  { label: '5年', days: 1825 },
   { label: '全部', days: 0 },
 ];
 
@@ -37,7 +45,7 @@ export default function DetailScreen({
   embedded?: boolean;
   onDeleted?: () => void;
 }) {
-  const { goBack, navigate, toggleCompare, dataVersion, bumpDataVersion } = useStore();
+  const { goBack, navigate, dataVersion, bumpDataVersion } = useStore();
   const [data, setData] = useState<HistoryResponse | null>(null);
   const [days, setDays] = useState(365);
   const [loading, setLoading] = useState(true);
@@ -57,6 +65,9 @@ export default function DetailScreen({
   const [candlesLoading, setCandlesLoading] = useState(false);
   const [intraday, setIntraday] = useState<GoldIntradayResponse | null>(null);
   const [intradayErr, setIntradayErr] = useState<string | null>(null);
+  const [rangeReady, setRangeReady] = useState(false);
+  const [hasSavedRange, setHasSavedRange] = useState(false);
+  const defaultRangeApplied = useRef(false);
   const isGoldSpot = data?.item.source_type === 'gold_spot';
 
   const showToast = (m: string) => {
@@ -64,17 +75,66 @@ export default function DetailScreen({
     setTimeout(() => setToast(null), 3500);
   };
 
+  // 恢复上次选择的区间与折线/K线偏好
   useEffect(() => {
-    setChartMode('line');
+    let cancelled = false;
+    Promise.all([
+      AsyncStorage.getItem(RANGE_STORAGE_KEY).catch(() => null),
+      AsyncStorage.getItem(CHART_MODE_STORAGE_KEY).catch(() => null),
+    ]).then(([r, m]) => {
+      if (cancelled) return;
+      if (r != null && RANGES.some((x) => String(x.days) === r)) {
+        setDays(Number(r));
+        setHasSavedRange(true);
+      }
+      if (m === 'kline' || m === 'line') setChartMode(m);
+      setRangeReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const selectRange = (d: number) => {
+    setDays(d);
+    setHasSavedRange(true);
+    defaultRangeApplied.current = true;
+    AsyncStorage.setItem(RANGE_STORAGE_KEY, String(d)).catch(() => {});
+  };
+
+  const selectChartMode = (m: 'line' | 'kline') => {
+    setChartMode(m);
+    AsyncStorage.setItem(CHART_MODE_STORAGE_KEY, m).catch(() => {});
+  };
+
+  useEffect(() => {
     setGoldCandles(null);
     setIntraday(null);
     setIntradayErr(null);
   }, [id]);
 
-  // 基础金价：当日分时实时行情，每 30 秒自动刷新
+  // 首次查看金条页且没有历史偏好时，默认展示 5 年长区间
+  useEffect(() => {
+    if (!rangeReady || hasSavedRange || defaultRangeApplied.current || !data) return;
+    defaultRangeApplied.current = true;
+    if (data.item.category === 'gold_bar') setDays(1825);
+  }, [rangeReady, hasSavedRange, data]);
+
+  // 基础金价：当日分时实时行情；盘中每 30 秒刷新，休市降频到 5 分钟，后台暂停
   useEffect(() => {
     if (!isGoldSpot) return;
     let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let foreground = true;
+    try {
+      foreground = AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
+    } catch {}
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
     const run = async () => {
       try {
         const r = await api.goldIntraday(id);
@@ -86,11 +146,35 @@ export default function DetailScreen({
         if (!cancelled) setIntradayErr(e?.message || '实时分时行情获取失败');
       }
     };
-    run();
-    const timer = setInterval(run, 30000);
+    const schedule = () => {
+      clearTimer();
+      if (cancelled || !foreground) return;
+      const delay = isGoldMarketOpen() ? 30000 : 300000;
+      timer = setTimeout(async () => {
+        await run();
+        if (!cancelled) schedule();
+      }, delay);
+    };
+    run().then(() => schedule());
+    let sub: any = null;
+    try {
+      sub = AppState.addEventListener('change', (st) => {
+        const active = st === 'active';
+        if (active && !foreground) {
+          foreground = true;
+          run().then(() => schedule());
+        } else if (!active && foreground) {
+          foreground = false;
+          clearTimer();
+        }
+      });
+    } catch {}
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      clearTimer();
+      try {
+        sub?.remove?.();
+      } catch {}
     };
   }, [id, isGoldSpot]);
 
@@ -137,9 +221,10 @@ export default function DetailScreen({
   }, [id, days]);
 
   useEffect(() => {
+    if (!rangeReady) return;
     setLoading(true);
     load();
-  }, [load, dataVersion]);
+  }, [load, dataVersion, rangeReady]);
 
   const handleRefreshPrice = async () => {
     setBusy(true);
@@ -250,7 +335,6 @@ export default function DetailScreen({
   const { item, stats, series, recent, premium_ratio } = data;
   const badge = CATEGORY_BADGE_COLORS[item.category] || CATEGORY_BADGE_COLORS.other;
   const tc = trendColor(stats.change_pct, theme.up, theme.down, theme.flat);
-  const lineColor = item.params?.color || (stats.change_pct ?? 0) > 0 ? (item.params?.color || theme.primary) : theme.primary;
   const isGoldCategory = item.category.startsWith('gold');
   const dec = stats.current != null && stats.current < 1000 ? 2 : stats.current != null && stats.current % 1 !== 0 ? 2 : 0;
   const gq = intraday?.quote || null;
@@ -314,7 +398,7 @@ export default function DetailScreen({
                 {item.source_type === 'gold_quote'
                   ? '数据源：真实挂牌价'
                   : item.source_type === 'gold_spot'
-                    ? '数据源：上金所/新浪真实行情'
+                    ? '数据源：上金所/金投网实时行情'
                     : `数据源：${item.source_type}`}
               </Text>
             </View>
@@ -323,11 +407,20 @@ export default function DetailScreen({
           <View style={styles.heroPriceRow}>
             <View>
               <Text style={styles.heroPrice}>
-                {stats.current != null ? `¥ ${formatPrice(stats.current, dec)}` : '暂无价格'}
+                {(() => {
+                  const hp = isGoldSpot && gq ? gq.price : stats.current;
+                  return hp != null ? `¥ ${formatPrice(hp, isGoldSpot && gq ? 2 : dec)}` : '暂无价格';
+                })()}
                 <Text style={styles.heroUnit}> {item.unit}</Text>
               </Text>
               <Text style={styles.heroSub}>
-                区间涨跌：{stats.change != null ? formatSigned(stats.change) : '--'}（{stats.change_pct != null ? formatSigned(stats.change_pct, '%') : '--'}）
+                {isGoldSpot && gq
+                  ? `今日 ${gq.change >= 0 ? '+' : ''}${gq.change.toFixed(2)}（${gq.changePct >= 0 ? '+' : ''}${gq.changePct.toFixed(2)}%） · 区间涨跌：${
+                      stats.change != null ? formatSigned(stats.change) : '--'
+                    }（${stats.change_pct != null ? formatSigned(stats.change_pct, '%') : '--'}）`
+                  : `区间涨跌：${stats.change != null ? formatSigned(stats.change) : '--'}（${
+                      stats.change_pct != null ? formatSigned(stats.change_pct, '%') : '--'
+                    }）`}
               </Text>
             </View>
             <View style={[styles.bigTrendPill, { backgroundColor: stats.change_pct! > 0 ? theme.upBg : stats.change_pct! < 0 ? theme.downBg : theme.flatBg }]}>
@@ -364,7 +457,7 @@ export default function DetailScreen({
             <View style={styles.chartHeader}>
               <Text style={styles.cardTitle}>今日实时行情（分时）</Text>
               <Text style={styles.mutedText}>
-                {gq?.time ? `更新 ${formatTimeOnly(Math.floor(gq.time / 1000))} · 30秒自动刷新` : '30秒自动刷新'}
+                {gq?.time ? `更新 ${formatTimeOnly(Math.floor(gq.time / 1000))} · ${isGoldMarketOpen() ? '盘中每30秒刷新' : '休市每5分钟刷新'}` : '盘中每30秒刷新'}
               </Text>
             </View>
             {gq ? (
@@ -383,7 +476,7 @@ export default function DetailScreen({
                   <QuoteCell label="最低" value={formatPrice(gq.low, 2)} color={theme.down} />
                   <QuoteCell label="昨收" value={formatPrice(gq.prevClose, 2)} />
                 </View>
-                {intradaySeries.length > 0 && (
+                {intradaySeries.length > 0 ? (
                   <PriceChart
                     series={intradaySeries}
                     height={190}
@@ -391,10 +484,13 @@ export default function DetailScreen({
                     targetPrice={null}
                     avgPrice={null}
                     decimals={2}
+                    volumes={(intraday?.points || []).map((p) => ({ ts: p.ts, value: p.volume }))}
                   />
+                ) : (
+                  <Text style={styles.noIntradayText}>当前休市或尚未开盘，暂无当日分时曲线（已展示最近报价）</Text>
                 )}
                 <Text style={styles.intradayNote}>
-                  分时图含夜盘交易时段，每30秒自动刷新 · 公开行情源：金投网/同花顺
+                  分时图含夜盘交易时段；交易时段每30秒刷新、休市自动降频、后台暂停 · 公开行情源：金投网/同花顺
                   {intradayErr ? ` · 最近一次刷新失败：${intradayErr}` : ''}
                 </Text>
               </>
@@ -415,7 +511,7 @@ export default function DetailScreen({
               {(['line', 'kline'] as const).map((m) => (
                 <TouchableOpacity
                   key={m}
-                  onPress={() => setChartMode(m)}
+                  onPress={() => selectChartMode(m)}
                   style={[styles.modeBtn, chartMode === m && styles.modeBtnActive]}
                 >
                   <Text style={[styles.modeText, chartMode === m && styles.modeTextActive]}>
@@ -429,7 +525,7 @@ export default function DetailScreen({
             {RANGES.map((r) => {
               const active = days === r.days;
               return (
-                <TouchableOpacity key={r.label} onPress={() => setDays(r.days)} style={[styles.rangeBtn, active && styles.rangeBtnActive]}>
+                <TouchableOpacity key={r.label} onPress={() => selectRange(r.days)} style={[styles.rangeBtn, active && styles.rangeBtnActive]}>
                   <Text style={[styles.rangeText, active && styles.rangeTextActive]}>{r.label}</Text>
                 </TouchableOpacity>
               );
@@ -460,6 +556,18 @@ export default function DetailScreen({
             <Text style={styles.minMaxText}>平均：{formatPrice(stats.avg, dec)}（虚线）</Text>
             <Text style={styles.minMaxText}>最高：{formatPrice(stats.high, dec)}</Text>
           </View>
+          {item.category.startsWith('gold') && data.coverage && data.coverage.count > 0 && (
+            <View style={styles.coverageBox}>
+              <Text style={styles.coverageTitle}>
+                数据覆盖：{formatDateFull(data.coverage.first_ts)} ~ {formatDateFull(data.coverage.last_ts)}（共 {data.coverage.count} 条真实记录）
+              </Text>
+              {item.category === 'gold_bar' && (
+                <Text style={styles.coverageText}>
+                  建行/工行/中行可回溯至 2016-04；招行公开历史源从 2025-06 开始。2020-01-03 ~ 2020-04-02 源站无报价，曲线在此处断层属正常。
+                </Text>
+              )}
+            </View>
+          )}
         </View>
 
         {/* 多维统计 */}
@@ -684,6 +792,7 @@ const styles = StyleSheet.create({
   quoteCellLabel: { fontSize: 10, color: theme.subtext, marginBottom: 2 },
   quoteCellVal: { fontSize: 13, fontWeight: '700', color: theme.text, fontVariant: ['tabular-nums'] },
   intradayNote: { fontSize: 10, color: theme.muted, textAlign: 'center', lineHeight: 15, marginTop: 6 },
+  noIntradayText: { fontSize: 12, color: theme.subtext, textAlign: 'center', paddingVertical: 18 },
   klineNote: { fontSize: 10, color: theme.muted, marginTop: 6, lineHeight: 15 },
   toggleChip: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 12, backgroundColor: '#F1F3F8' },
   toggleChipText: { fontSize: 11, color: theme.subtext, fontWeight: '600' },
@@ -693,6 +802,9 @@ const styles = StyleSheet.create({
   rangeText: { fontSize: 12, color: theme.subtext, fontWeight: '600' },
   rangeTextActive: { color: theme.primary, fontWeight: '700' },
   minMaxRow: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: theme.border },
+  coverageBox: { marginTop: 8, backgroundColor: '#F8FAFF', borderRadius: 8, padding: 8, borderWidth: 1, borderColor: '#E3EAFB' },
+  coverageTitle: { fontSize: 10.5, fontWeight: '700', color: '#334E7A', lineHeight: 16 },
+  coverageText: { fontSize: 10, color: theme.subtext, lineHeight: 15, marginTop: 3 },
   minMaxText: { fontSize: 11, color: theme.subtext },
   statGrid: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 6 },
   statCell: { width: '25%', paddingVertical: 10, paddingRight: 6 },

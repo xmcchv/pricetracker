@@ -3,6 +3,7 @@ node_modules/
 .expo/
 dist/
 web-build/
+app/tests_dist/
 *.log
 npm-debug.*
 

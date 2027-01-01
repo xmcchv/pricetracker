@@ -118,6 +118,13 @@ const remoteApi = {
     request<import('./types').GoldIntradayResponse>(`/api/items/${id}/gold-intraday`),
   goldCandles: (id: number) =>
     request<{ candles: import('./types').CandlePoint[] }>(`/api/items/${id}/gold-candles`),
+  storageStats: () =>
+    request<{
+      total_points: number;
+      total_bytes: number;
+      header_bytes?: number;
+      items: { id: number; name: string; count: number; bytes: number }[];
+    }>('/api/storage-stats'),
 };
 
 export function isLocalEngineEnabled() {

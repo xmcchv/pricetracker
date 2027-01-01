@@ -139,8 +139,18 @@ function sourceDescOfItem(item: Item): string {
   return item.source_type;
 }
 
+function adjustOfItem(item: Item): number {
+  const n = Number(item.params?.adjust);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function effectivePriceOf(item: Item, rawPrice: number | null | undefined): number | null {
+  if (rawPrice == null) return null;
+  return Math.round((rawPrice + adjustOfItem(item)) * 100) / 100;
+}
+
 export default function ProductScreen({ id, initialRole }: { id: number; initialRole?: string }) {
-  const { goBack, navigate, dataVersion, bumpDataVersion } = useStore();
+  const { goBack, navigate, setTab, setCompareIds, dataVersion, bumpDataVersion } = useStore();
   const [data, setData] = useState<ProductDetailResponse | null>(null);
   const [activeRole, setActiveRole] = useState<string>(initialRole || '');
   const [selectedByRole, setSelectedByRole] = useState<Record<string, number>>({});
@@ -154,12 +164,15 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
   // 多链接比价
   const [busyItemId, setBusyItemId] = useState<number | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
+  const [refreshProgress, setRefreshProgress] = useState<{ done: number; total: number } | null>(null);
+  const [linkSort, setLinkSort] = useState<'price' | 'change' | 'updated'>('price');
   const [toast, setToast] = useState<string | null>(null);
   const [linkSheetOpen, setLinkSheetOpen] = useState(false);
   const [linkInput, setLinkInput] = useState('');
   const [linkPlatform, setLinkPlatform] = useState<'auto' | ShopPlatformKey>('auto');
   const [linkShop, setLinkShop] = useState('');
   const [linkPrice, setLinkPrice] = useState('');
+  const [linkAdjust, setLinkAdjust] = useState('');
   const [linkNote, setLinkNote] = useState('');
   const [linkMsg, setLinkMsg] = useState<string | null>(null);
   const [linkResolving, setLinkResolving] = useState(false);
@@ -284,6 +297,7 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
     setLinkPlatform('auto');
     setLinkShop('');
     setLinkPrice('');
+    setLinkAdjust('');
     setLinkNote('');
     setLinkMsg(null);
     setLinkResolved(null);
@@ -371,6 +385,20 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
       if (!(priceNum > 0)) throw new Error('请填写当前价格（横向比价需要现价）');
       const platformInfo = SHOP_PLATFORMS[r.platform];
       const shop = linkShop.trim() || `${platformInfo.label}店铺`;
+      let sourceType = r.sourceType;
+      if (sourceType === 'taobao' && !r.taobaoItemId) sourceType = 'manual';
+      // 重复链接检测：同一 URL / 京东 SKU / 淘宝商品 ID / 自动源标识只允许添加一次
+      const dup = currentRoleList.find((s) => {
+        const p = s.item.params || {};
+        if (r.url && p.url && String(p.url) === r.url) return true;
+        if (r.sku && p.sku && String(p.sku) === r.sku) return true;
+        if (r.taobaoItemId && p.taobao_item_id && String(p.taobao_item_id) === String(r.taobaoItemId)) return true;
+        if (sourceType !== 'manual' && s.item.source_ref && s.item.source_ref === r.sourceRef) return true;
+        return false;
+      });
+      if (dup) {
+        throw new Error(`该链接已在比价列表中（${dup.item.params?.shop || dup.item.name}），无需重复添加`);
+      }
       const isPhoneNew = data.product.kind === 'phone' && activeRole === 'new';
       const category = isPhoneNew ? 'phone_new' : 'other';
       const unit = data.product.kind === 'phone' ? '元/台' : '元';
@@ -384,8 +412,8 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
       if (r.sharePrice) params.share_price = r.sharePrice;
       if (r.shareUrl) params.share_url = r.shareUrl;
       if (linkNote.trim()) params.note = linkNote.trim();
-      let sourceType = r.sourceType;
-      if (sourceType === 'taobao' && !params.taobao_item_id) sourceType = 'manual';
+      const adjustValue = parseFloat(linkAdjust);
+      if (Number.isFinite(adjustValue) && adjustValue !== 0) params.adjust = Math.round(adjustValue * 100) / 100;
       const initialFromReal =
         r.sourceType !== 'manual' && r.price != null && Math.abs(r.price - priceNum) < 0.005;
       await api.createItem({
@@ -438,18 +466,31 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
       return;
     }
     setRefreshingAll(true);
+    const total = targets.length;
+    let done = 0;
     let ok = 0;
+    setRefreshProgress({ done: 0, total });
     try {
-      for (const s of targets) {
-        const r = await api.refreshOne(s.item.id);
-        if (r.ok) ok++;
-      }
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < targets.length) {
+          const s = targets[cursor++];
+          try {
+            const r = await api.refreshOne(s.item.id);
+            if (r.ok) ok++;
+          } catch {}
+          done++;
+          setRefreshProgress({ done, total });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(3, total) }, () => worker()));
       bumpDataVersion();
-      showToast(`刷新完成：${ok}/${targets.length} 个链接获取到最新价`);
+      showToast(`刷新完成：${ok}/${total} 个链接获取到最新价`);
     } catch (e: any) {
       showToast(e.message || '刷新失败');
     } finally {
       setRefreshingAll(false);
+      setRefreshProgress(null);
     }
   };
 
@@ -584,19 +625,37 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
 
   // ---------- 多链接横向比价列表 ----------
   const renderCompareList = () => {
-    const sorted = [...currentRoleList].sort((a, b) => {
-      const pa = a.latest?.price ?? Number.POSITIVE_INFINITY;
-      const pb = b.latest?.price ?? Number.POSITIVE_INFINITY;
+    const enriched = currentRoleList.map((s) => ({
+      s,
+      adj: adjustOfItem(s.item),
+      eff: effectivePriceOf(s.item, s.latest?.price),
+    }));
+    const sorted = [...enriched].sort((a, b) => {
+      if (linkSort === 'change') {
+        const ca = a.s.change_7d_pct;
+        const cb = b.s.change_7d_pct;
+        if (ca == null && cb == null) return 0;
+        if (ca == null) return 1;
+        if (cb == null) return -1;
+        return ca - cb;
+      }
+      if (linkSort === 'updated') {
+        const ta = a.s.latest?.ts || 0;
+        const tb = b.s.latest?.ts || 0;
+        if (ta !== tb) return tb - ta;
+      }
+      const pa = a.eff ?? Number.POSITIVE_INFINITY;
+      const pb = b.eff ?? Number.POSITIVE_INFINITY;
       if (pa !== pb) return pa - pb;
-      return a.item.id - b.item.id;
+      return a.s.item.id - b.s.item.id;
     });
-    const pricedList = sorted.filter((s) => s.latest?.price != null);
+    const pricedList = sorted.filter((x) => x.eff != null);
     const best = pricedList[0] || null;
-    const bestPrice = best?.latest?.price ?? null;
-    const maxPrice = pricedList.length ? Math.max(...pricedList.map((s) => s.latest!.price)) : null;
-    const unit = sorted[0]?.item.unit || (isPhone ? '元/台' : '元');
-    const bestTitle = best ? best.item.params?.shop || best.item.name : '';
-    const bestPlatform = best ? platformOfItem(best.item) : null;
+    const bestPrice = best?.eff ?? null;
+    const maxPrice = pricedList.length ? Math.max(...pricedList.map((x) => x.eff as number)) : null;
+    const unit = sorted[0]?.s.item.unit || (isPhone ? '元/台' : '元');
+    const bestTitle = best ? best.s.item.params?.shop || best.s.item.name : '';
+    const bestPlatform = best ? platformOfItem(best.s.item) : null;
     const spread = bestPrice != null && maxPrice != null ? maxPrice - bestPrice : null;
     const spreadPct = spread != null && bestPrice ? (spread / bestPrice) * 100 : null;
     const dec = (v: number) => (v < 1000 ? 2 : 0);
@@ -646,11 +705,45 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
               disabled={refreshingAll}
             >
               <Text style={styles.compareRefreshText}>
-                {refreshingAll ? '刷新中…' : '刷新可抓取链接'}
+                {refreshingAll
+                  ? `刷新中 ${refreshProgress?.done ?? 0}/${refreshProgress?.total ?? 0}`
+                  : '刷新可抓取链接'}
               </Text>
             </TouchableOpacity>
           </View>
+          {sorted.length >= 2 && (
+            <TouchableOpacity
+              style={styles.compareOverlayBtn}
+              onPress={() => {
+                setCompareIds(sorted.slice(0, 10).map((x) => x.s.item.id));
+                setTab('compare');
+              }}
+            >
+              <Ionicons name="analytics-outline" size={14} color={theme.primary} />
+              <Text style={styles.compareOverlayText}>
+                多链接同图走势对比（{Math.min(sorted.length, 10)} 条）
+              </Text>
+            </TouchableOpacity>
+          )}
         </View>
+
+        {sorted.length > 1 && (
+          <View style={styles.sortRow}>
+            {[
+              { k: 'price' as const, l: '价格 / 比最低贵' },
+              { k: 'change' as const, l: '7日涨跌（跌得多在前）' },
+              { k: 'updated' as const, l: '最近更新' },
+            ].map((o) => (
+              <TouchableOpacity
+                key={o.k}
+                style={[styles.sortChip, linkSort === o.k && styles.sortChipActive]}
+                onPress={() => setLinkSort(o.k)}
+              >
+                <Text style={[styles.sortChipText, linkSort === o.k && styles.sortChipTextActive]}>{o.l}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        )}
 
         {sorted.length === 0 ? (
           <View style={styles.compareEmptyBox}>
@@ -663,11 +756,11 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
             </TouchableOpacity>
           </View>
         ) : (
-          sorted.map((s) => {
+          sorted.map(({ s, adj, eff }) => {
             const it = s.item;
             const info = platformOfItem(it);
-            const price = s.latest?.price ?? null;
-            const isBest = best != null && it.id === best.item.id && price != null && pricedList.length > 1;
+            const price = eff;
+            const isBest = best != null && it.id === best.s.item.id && price != null && pricedList.length > 1;
             const diff = price != null && bestPrice != null ? price - bestPrice : null;
             const change = s.change_7d_pct;
             const tc = trendColor(change, theme.up, theme.down, theme.flat);
@@ -711,6 +804,12 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
                       </Text>
                     )}
                   </View>
+                  {adj !== 0 && s.latest && (
+                    <Text style={styles.linkAdjustNote}>
+                      牌价 ¥{formatPrice(s.latest.price, dec(s.latest.price))} ·{' '}
+                      {adj > 0 ? `运费/加价 +¥${formatPrice(adj, 1)}` : `券后/优惠 -¥${formatPrice(Math.abs(adj), 1)}`}
+                    </Text>
+                  )}
                   <View style={styles.linkMetaRow}>
                     <Text style={styles.linkMeta} numberOfLines={1}>
                       {sourceDescOfItem(it)}
@@ -759,7 +858,7 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
 
         {sorted.length > 0 && (
           <Text style={styles.compareHint}>
-            按当前价从低到高排列 · 点击任意链接查看走势、历史记录，或在详情页编辑/删除、手动更新价格
+            点击任意链接查看走势、历史记录，或在详情页编辑/删除、手动更新价格 · 价格按券后/运费调整后的到手价计算
           </Text>
         )}
 
@@ -964,6 +1063,15 @@ export default function ProductScreen({ id, initialRole }: { id: number; initial
                 style={styles.input}
               />
 
+              <Text style={styles.sheetLabel}>运费 / 券后调整（元，可选）</Text>
+              <TextInput
+                value={linkAdjust}
+                onChangeText={setLinkAdjust}
+                keyboardType="numeric"
+                placeholder="如 +8 表示加运费，-20 表示券后优惠 20 元"
+                style={styles.input}
+              />
+
               <Text style={styles.sheetLabel}>备注（可选）</Text>
               <TextInput
                 value={linkNote}
@@ -1113,6 +1221,25 @@ const styles = StyleSheet.create({
   compareAddText: { color: '#fff', fontSize: 13, fontWeight: '700' },
   compareRefreshBtn: { flex: 1, borderRadius: 10, paddingVertical: 11, alignItems: 'center', borderWidth: 1, borderColor: theme.primary, backgroundColor: '#fff' },
   compareRefreshText: { color: theme.primary, fontSize: 13, fontWeight: '700' },
+  compareOverlayBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    marginTop: 8,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: '#F1F5FB',
+    borderWidth: 1,
+    borderColor: '#DCE6F7',
+  },
+  compareOverlayText: { fontSize: 12, fontWeight: '700', color: theme.primary },
+  sortRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 },
+  sortChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: '#EEF1F6' },
+  sortChipActive: { backgroundColor: theme.primary },
+  sortChipText: { fontSize: 11, fontWeight: '600', color: theme.subtext },
+  sortChipTextActive: { color: '#fff', fontWeight: '700' },
+  linkAdjustNote: { fontSize: 10.5, color: '#B45309', marginTop: 4, fontWeight: '600' },
   compareEmptyBox: {
     backgroundColor: '#fff',
     borderRadius: 16,

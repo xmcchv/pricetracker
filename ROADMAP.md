@@ -30,44 +30,64 @@
   - 基础金价仍优先使用金投网/同花顺真实日 K（开/高/低/收，2006 年至今），加载前或失败时回退到 `candles`；
   - 金条 / 首饰金 / 普通商品的 K 线切换后使用完整日 K 数据，长区间由图表自动合并为周 / 月。
 
-## P1：数据源与刷新体验（下一步）
+## P1：数据源与刷新体验（本轮落地）
 
-- [ ] **分时行情节流与重试**
-  - `DetailScreen` 每 30 秒轮询在后台 / 休市时段仍请求；金投网接口偶发失败无重试。
-  - 计划：`AppState` 控制前后台；按交易时段（含夜盘）动态调整频率；失败指数退避 + 最多 3 次重试；可考虑在页面不可见时暂停。
-- [ ] **Python 开发后端补齐新接口**
-  - `api.ts` 的 `goldIntraday` / `goldCandles` 目前仅 `localApi` 实现，Web 默认连后端时会 404。
-  - 计划：在 `backend/app/main.py` 增加 `/api/items/{id}/gold-intraday`、`/api/items/{id}/gold-candles`，并同步长历史银行金条数据源；或在默认 Web 预览强制本地引擎。
-- [ ] **实时价与历史 hero 统一口径**
-  - 基础金价顶部 hero 现价取落库历史（新浪/SGE），分时卡片取金投网实时价，可能相差几分钱。
-  - 计划：基础金价 hero 优先使用实时报价；落库统一来源并按分钟去重，避免 30 分钟刷新积累重复快照点。
-- [ ] **升级补拉只跑银行金条**
-  - `barHistoryV2Done` 目前触发完整 `backfillRealGold`（上金所多页 + 首饰金 + 银行）。
-  - 计划：拆出 `backfillBankBarsOnly`，升级用户只补银行金条长历史，减少无谓请求。
-- [ ] **长历史覆盖说明与缺口标注**
-  - 建行/工行/中行 2020-01-03 ~ 2020-04-02 源站缺失；招行仅 2025-06 起。
-  - 计划：在详情页或帮助弹窗标注数据区间与缺口，避免用户误以为丢数据。
+- [x] **分时行情节流与重试**
+  - 实现：`app/src/local/collectors.ts`、`app/src/screens/DetailScreen.tsx`
+  - 新增 `httpGetTextWithRetry`（分时行情最多 3 次、报价/日K 2 次、指数退避 350ms 起），银行金条长历史分页请求也带重试；
+  - 新增 `isGoldMarketOpen()`（北京时间，含日盘 09:00-11:30 / 13:30-15:30 与夜盘 20:00-次日 02:30）；
+  - 分时刷新改为递归定时：盘中每 30 秒、休市降频到每 5 分钟；监听 `AppState`，切到后台暂停轮询，回到前台立即刷新并恢复调度；
+  - 休市/节假日源站用昨收填满分时模板（成交量全 0）时不再绘制伪分时曲线，只展示最近报价并提示休市；
+  - 实时涨跌额/幅改为由「最新价 - 昨收」计算，避免源站偶发过期涨跌字段导致口径不一致。
 
-## P2：界面与交互细节
+- [x] **Python 开发后端补齐新接口与长历史源**
+  - 实现：`backend/app/main.py`、`backend/app/collectors/gold_real.py`、`backend/app/gold_history.py`
+  - 新增 `GET /api/items/{id}/gold-intraday`、`GET /api/items/{id}/gold-candles`、`POST /api/gold/backfill-bank-bars`；
+  - 后端 `history` 同步返回 `candles`（未降采样日K）与 `coverage`；黄金默认角色改为 `base`、商品列表按最低价选 primary、删除价格项保留商品本体，与手机端一致；
+  - 银行金条回填改用金投网/同花顺长历史（失败回退 t-goldream），并支持只补银行金条。
 
-- [ ] **历史区间增加 3 年 / 5 年档或记住上次选择**
-  - 金条已可回溯 2016 年，默认 365 天看不全；建议金条默认更长区间并持久化用户选择。
-- [ ] **首页黄金卡片口径统一**
-  - 卡片主价显示「金条价格」，点击进入「基础金价」；建议主价与入口统一或明确文案提示。
-- [ ] **多链接比价增强**
-  - 多条链接同图走势叠加对比；
-  - 按「比最低贵 / 7日涨跌 / 更新时间」排序；
-  - 运费 / 券后到手价字段、重复链接检测；
-  - 「刷新可抓取链接」并发执行并显示 x/y 进度。
-- [ ] **K 线与分时细节**
-  - 记住「折线 / K线」偏好；分时可加成交量柱或交易时段底纹。
+- [x] **实时价与历史 hero 统一口径**
+  - 实现：`app/src/local/engine.ts`、`app/src/screens/DetailScreen.tsx`、`backend/app/main.py`
+  - 基础金价 30 分钟自动刷新落库优先使用与分时卡片一致的金投网/同花顺实时报价（失败回退新浪）；
+  - 同一分钟内或当日同价已记录时不再重复落点（提示「当前价未变，未重复记录」）；
+  - 基础金价详情页顶部 hero 现价与涨跌改为实时报价（展示「今日涨跌 · 区间涨跌」），与分时卡片一致。
 
-## P3：工程化
+- [x] **升级补拉只跑银行金条**
+  - 实现：`app/src/local/engine.ts` `backfillBankBarsInternal` / `runBankBackfillOnly`
+  - 首次安装仍走完整黄金回填；老用户 `barHistoryV2Done` 升级补拉只请求 4 家银行金条，不再重跑上金所多页与首饰金。
 
-- [ ] **CI 增加类型检查与单元测试**
-  - `.github/workflows/build-app.yml` 在 Gradle 前加 `npx tsc --noEmit`；
-  - 利用 `engine.ts` 的 `__setStorageForTest` 给统计函数、日 K 聚合、平台识别、分片存储补单测。
-- [ ] **清理无用代码**
-  - `DetailScreen` 中未使用的 `lineColor`（含运算符优先级问题）、未使用的 `formatDateShort` 导入等。
-- [ ] **数据库体积 / 点数观测入口**
-  - 增加调试信息展示各分片大小与总点数，观察长期累积后的存储占用。
+- [x] **长历史覆盖说明与缺口标注**
+  - 实现：`app/src/screens/DetailScreen.tsx`、`HistoryResponse.coverage`
+  - 详情页图表卡下方显示「数据覆盖：起始日期 ~ 结束日期（共 N 条真实记录）」；
+  - 金条页明确说明：建行/工行/中行可回溯至 2016-04，招行公开历史源从 2025-06 开始，2020-01-03 ~ 2020-04-02 源站无报价属正常断层。
+
+## P2：界面与交互细节（本轮落地）
+
+- [x] **历史区间增加 3 年 / 5 年档并记住上次选择**
+  - 实现：`app/src/screens/DetailScreen.tsx`
+  - 区间档位新增「3年」「5年」；上次选择的区间存入 `pricetracker_chart_range_v1`，下次打开详情页自动恢复；
+  - 首次查看金条页且无历史偏好时默认展示 5 年长区间（其余品类保持默认 1 年）。
+- [x] **首页黄金卡片口径统一**
+  - 实现：`app/src/screens/HomeScreen.tsx`、`engine.ts`、`backend/app/main.py`
+  - 黄金卡片主价改为「基础金价」并展示当前最低基础金价品种；下方两格分别为「首饰金价格」「金条价格」，点击卡片主体与「基础金价」一致。
+- [x] **多链接比价增强**
+  - 实现：`app/src/screens/ProductScreen.tsx`、`app/src/screens/AddItemScreen.tsx`
+  - 新增「多链接同图走势对比」，一键把当前比价列表的链接送去多维对比页同图叠加；
+  - 新增排序：价格 / 比最低贵、7日涨跌（跌得多在前）、最近更新；
+  - 新增「运费 / 券后调整（元）」字段（正数加价/运费，负数券后优惠），列表按调整后的到手价排序与标注；
+  - 添加链接时做重复检测（同 URL / 京东 SKU / 淘宝商品 ID / 自动源标识）；
+  - 「刷新可抓取链接」改为 3 并发并显示 `x/y` 进度。
+- [x] **K 线与分时细节**
+  - 记住「折线 / K线」偏好（`pricetracker_chart_mode_v1`）；
+  - 分时图底部新增成交量柱。
+
+## P3：工程化（本轮落地）
+
+- [x] **CI 增加类型检查与单元测试**
+  - `.github/workflows/build-app.yml` 在 `npm ci` 后增加 `npx tsc --noEmit` 与 `npm test`；
+  - 新增 `app/tsconfig.test.json` 与 `app/tests/engine.test.js`（Node 内置 test runner），覆盖平台识别、黄金交易时段判断、旧库迁移分片与重启恢复、删除价格项保留商品、日K聚合、商品最低价 primary 等。
+- [x] **清理无用代码**
+  - 移除 `DetailScreen` 未使用的 `lineColor`、`formatDateShort` 导入与 `toggleCompare` 解构。
+- [x] **数据库体积 / 点数观测入口**
+  - `localApi.storageStats()` / `GET /api/storage-stats` 返回总点数、总字节数及每个价格项的分片大小；
+  - 首页副标题展示「N 条 / X.XX MB」本机数据占用。

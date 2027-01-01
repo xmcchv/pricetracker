@@ -1,7 +1,10 @@
 import asyncio
+import datetime as dt
+import json
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import FastAPI, HTTPException, Query
@@ -12,6 +15,13 @@ from . import db, seed, stats
 from .collectors.base import CollectError
 from .collectors.custom import COLLECTORS
 from .collectors.gold import BRAND_PRESETS, fetch_sina_gold
+from .collectors.gold_real import (
+    fetch_gold_daily_candles,
+    fetch_gold_intraday,
+    fetch_gold_realtime_quote,
+)
+
+BJ_TZ = ZoneInfo("Asia/Shanghai")
 
 CATEGORIES = [
     {"key": "all", "label": "全部"},
@@ -32,6 +42,26 @@ async def refresh_item(item: dict[str, Any]) -> dict[str, Any]:
         return {"item_id": item["id"], "ok": False, "skipped": True, "message": "手动维护物品不会自动生成价格点，请点击“录入价格”添加真实记录"}
     if st == "gold_model":
         return {"item_id": item["id"], "ok": False, "skipped": True, "message": "溢价模型估算源已停用，请改用真实挂牌价或手动录入牌价"}
+    if st == "gold_spot":
+        ref = item.get("source_ref") or "au9999"
+        label = ref if ref != "autd" else "Au(T+D)"
+        try:
+            quote = await fetch_gold_realtime_quote(ref)
+        except Exception:
+            quote = None
+        if quote and quote.get("price", 0) > 0:
+            price = float(quote["price"])
+            note = f"实时行情：{label}（金投网/同花顺，昨收 {quote.get('prevClose')}）"
+            prev = db.latest_point(item["id"])
+            now = int(time.time())
+            same_minute = bool(prev and prev["ts"] // 60 == now // 60)
+            same_day = dt.datetime.fromtimestamp(now, tz=BJ_TZ).strftime("%Y-%m-%d")
+            prev_day = dt.datetime.fromtimestamp(prev["ts"], tz=BJ_TZ).strftime("%Y-%m-%d") if prev else ""
+            same_price_today = bool(prev and prev.get("source") == "real" and abs(prev["price"] - price) < 1e-6 and prev_day == same_day)
+            if same_minute or same_price_today:
+                return {"item_id": item["id"], "ok": True, "price": price, "note": label, "toast": f"当前价 ¥{price} 未变，未重复记录"}
+            pt = db.add_point(item["id"], price, source="real", note=note)
+            return {"item_id": item["id"], "ok": True, "price": pt["price"], "note": label}
     collector = COLLECTORS.get(st)
     if not collector:
         return {"item_id": item["id"], "ok": False, "error": f"未知数据源 {st}"}
@@ -241,7 +271,7 @@ async def gold_spot():
 
 # ---------- 商品聚合接口 ----------
 
-DEFAULT_ROLE_BY_KIND = {"phone": "new", "gold": "bar", "general": "default"}
+DEFAULT_ROLE_BY_KIND = {"phone": "new", "gold": "base", "general": "default"}
 
 
 def _summarize_product_items(pid: int, range_days: int = 30) -> list[dict[str, Any]]:
@@ -262,7 +292,7 @@ def _role_brief(summaries: list[dict[str, Any]], role: str) -> dict[str, Any]:
 
 
 def _default_role_for_product(kind: str, summaries: list[dict[str, Any]]) -> str:
-    pref = ["bar", "base"] if kind == "gold" else (["new", "used"] if kind == "phone" else ["default", "new"])
+    pref = ["base", "bar"] if kind == "gold" else (["new", "used"] if kind == "phone" else ["default", "new"])
     for r in pref:
         if any((s["item"].get("role") or "default") == r for s in summaries):
             return r
@@ -277,7 +307,11 @@ def list_products_api(range_days: int = 30):
         summaries = _summarize_product_items(p["id"], range_days)
         def_role = _default_role_for_product(p["kind"], summaries)
         primary_list = [s for s in summaries if (s["item"].get("role") or "default") == def_role]
-        primary = primary_list[0] if primary_list else None
+        priced = sorted(
+            [s for s in primary_list if s.get("latest") and s["latest"].get("price") is not None],
+            key=lambda s: s["latest"]["price"],
+        )
+        primary = priced[0] if priced else (primary_list[0] if primary_list else None)
         roles_brief = {}
         for r in ("new", "used", "bar", "jewelry", "base", "default"):
             b = _role_brief(summaries, r)
@@ -382,11 +416,7 @@ def update_item(item_id: int, payload: dict[str, Any]):
 def remove_item(item_id: int):
     item = db.get_item(item_id)
     db.delete_item(item_id)
-    # 非黄金商品下若已无任何价格项，自动清理空商品，保持首页商品列表干净
-    if item and item.get("product_id"):
-        p = db.get_product(item["product_id"])
-        if p and p["kind"] != "gold" and not db.get_items_by_product(p["id"]):
-            db.delete_product(p["id"])
+    # 与手机端一致：删除价格项保留商品本体，避免误删整个商品
     return {"ok": True}
 
 
@@ -398,12 +428,38 @@ async def refresh_one(item_id: int):
     return await refresh_item(item)
 
 
+def _build_daily_candles(points: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按北京时间自然日聚合未降采样日K：单日多点为 开=首/收=末/高=最高/低=最低；单点为 开=前收。"""
+    by_day: dict[str, list[dict[str, Any]]] = {}
+    for p in points:
+        day = dt.datetime.fromtimestamp(p["ts"], tz=BJ_TZ).strftime("%Y-%m-%d")
+        by_day.setdefault(day, []).append(p)
+    out: list[dict[str, Any]] = []
+    prev_close: Optional[float] = None
+    for day in sorted(by_day):
+        arr = sorted(by_day[day], key=lambda p: (p["ts"], p.get("id") or 0))
+        close = float(arr[-1]["price"])
+        open_ = float(arr[0]["price"]) if len(arr) > 1 else (prev_close if prev_close is not None else close)
+        high = max([open_, close] + [float(p["price"]) for p in arr])
+        low = min([open_, close] + [float(p["price"]) for p in arr])
+        out.append({
+            "ts": arr[-1]["ts"],
+            "open": round(open_, 2),
+            "high": round(high, 2),
+            "low": round(low, 2),
+            "close": round(close, 2),
+        })
+        prev_close = close
+    return out
+
+
 @app.get("/api/items/{item_id}/history")
 def history(item_id: int, days: int = 0):
     item = db.get_item(item_id)
     if not item:
         raise HTTPException(status_code=404, detail="物品不存在")
     # 始终只返回真实与手动记录（即使旧客户端传 include_demo=true 也不返回仿真点）
+    all_pts = db.get_points(item_id, days=None)
     pts = db.get_points(item_id, days=days if days > 0 else None)
     series = stats.downsample(pts, 240)
     st = stats.compute_stats(pts, item.get("target_price"), item.get("target_direction", "below"))
@@ -426,7 +482,39 @@ def history(item_id: int, days: int = 0):
         "premium_ratio": premium_ratio,
         "series": series,
         "recent": recent,
+        "candles": _build_daily_candles(pts),
+        "coverage": {
+            "first_ts": all_pts[0]["ts"] if all_pts else 0,
+            "last_ts": all_pts[-1]["ts"] if all_pts else 0,
+            "count": len(all_pts),
+        },
     }
+
+
+@app.get("/api/items/{item_id}/gold-intraday")
+async def gold_intraday(item_id: int):
+    item = db.get_item(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="物品不存在")
+    if item.get("source_type") != "gold_spot":
+        raise HTTPException(status_code=400, detail="仅基础金价品种支持当日分时行情")
+    try:
+        return await fetch_gold_intraday(item.get("source_ref") or "au9999")
+    except CollectError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+
+
+@app.get("/api/items/{item_id}/gold-candles")
+async def gold_candles(item_id: int):
+    item = db.get_item(item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="物品不存在")
+    if item.get("source_type") != "gold_spot":
+        raise HTTPException(status_code=400, detail="仅基础金价品种支持真实日K线")
+    try:
+        return {"candles": await fetch_gold_daily_candles(item.get("source_ref") or "au9999")}
+    except CollectError as e:
+        raise HTTPException(status_code=502, detail=str(e))
 
 
 def _find_au9999_id() -> int:
@@ -483,6 +571,29 @@ async def backfill_real_gold_api():
     from .gold_history import backfill_real_gold
 
     return await asyncio.wait_for(backfill_real_gold(), timeout=120)
+
+
+@app.post("/api/gold/backfill-bank-bars")
+async def backfill_bank_bars_api():
+    """只补银行投资金条长历史（升级兼容用，不重跑上金所/首饰金）。"""
+    from .gold_history import backfill_bank_bars_only
+
+    return await asyncio.wait_for(backfill_bank_bars_only(), timeout=120)
+
+
+@app.get("/api/storage-stats")
+def storage_stats_api():
+    items = []
+    total_points = 0
+    total_bytes = 0
+    for it in db.list_items():
+        pts = db.get_points(it["id"], days=None)
+        n = len(pts)
+        size = len(json.dumps(pts, ensure_ascii=False, default=str).encode("utf-8"))
+        total_points += n
+        total_bytes += size
+        items.append({"id": it["id"], "name": it["name"], "count": n, "bytes": size})
+    return {"total_points": total_points, "total_bytes": total_bytes, "items": items}
 
 
 @app.get("/api/compare")

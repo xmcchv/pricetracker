@@ -43,6 +43,7 @@ export default function HomeScreen() {
   const [error, setError] = useState<string | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [storageStat, setStorageStat] = useState<{ total_points: number; total_bytes: number } | null>(null);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -65,6 +66,13 @@ export default function HomeScreen() {
     setLoading(true);
     load();
   }, [load, dataVersion]);
+
+  useEffect(() => {
+    api
+      .storageStats()
+      .then((r) => setStorageStat({ total_points: r.total_points, total_bytes: r.total_bytes }))
+      .catch(() => {});
+  }, [dataVersion]);
 
   const onPullRefresh = async () => {
     setRefreshing(true);
@@ -97,7 +105,12 @@ export default function HomeScreen() {
       <View style={styles.header}>
         <View style={{ flex: 1 }}>
           <Text style={styles.title}>价格跟踪</Text>
-          <Text style={styles.subtitle}>本机独立运行 · 数据仅存本机 · 红涨绿跌 · 下拉刷新行情</Text>
+          <Text style={styles.subtitle}>
+            本机独立运行 · 数据仅存本机 · 红涨绿跌 · 下拉刷新行情
+            {storageStat
+              ? ` · ${storageStat.total_points}条/${(storageStat.total_bytes / 1024 / 1024).toFixed(2)}MB`
+              : ''}
+          </Text>
         </View>
         <TouchableOpacity
           style={[styles.headerBtn, selectMode && { backgroundColor: theme.primary }]}
@@ -155,7 +168,7 @@ export default function HomeScreen() {
               </View>
 
               {(() => {
-                const barBrief = goldEntry.roles['bar'];
+                const baseBrief = goldEntry.roles['base'];
                 const p = goldEntry.primary;
                 const change = p?.change_7d_pct ?? null;
                 const tc = change != null && change > 0 ? theme.up : change != null && change < 0 ? theme.down : theme.subtext;
@@ -163,9 +176,9 @@ export default function HomeScreen() {
                   <>
                     <View style={styles.goldMainRow}>
                       <View style={{ flex: 1 }}>
-                        <Text style={styles.goldSubLabel}>金条价格（{barBrief?.count || 0} 个报价）</Text>
+                        <Text style={styles.goldSubLabel}>基础金价（{baseBrief?.count || 0} 个品种）</Text>
                         <Text style={styles.goldBigPrice}>
-                          {p?.latest ? `¥${formatPrice(p.latest.price, p.latest.price < 1000 ? 2 : 2)}` : '待采集'}
+                          {p?.latest ? `¥${formatPrice(p.latest.price, 2)}` : '待采集'}
                           <Text style={styles.goldUnit}> 元/克</Text>
                         </Text>
                         {change != null && (
@@ -187,11 +200,11 @@ export default function HomeScreen() {
                       </TouchableOpacity>
                       <TouchableOpacity
                         style={[styles.goldSubCell, { borderLeftWidth: 1, borderLeftColor: '#EDD9A3' }]}
-                        onPress={() => navigate({ name: 'product', id: goldEntry.product.id, role: 'base' })}
+                        onPress={() => navigate({ name: 'product', id: goldEntry.product.id, role: 'bar' })}
                       >
-                        <Text style={styles.goldCellLabel}>基础金价</Text>
-                        <Text style={styles.goldCellVal}>{fmtBriefPrice(goldEntry.roles['base'])}</Text>
-                        <Text style={styles.goldCellLink}>Au99.99 行情 ›</Text>
+                        <Text style={styles.goldCellLabel}>金条价格</Text>
+                        <Text style={styles.goldCellVal}>{fmtBriefPrice(goldEntry.roles['bar'])}</Text>
+                        <Text style={styles.goldCellLink}>查看银行金条 ›</Text>
                       </TouchableOpacity>
                     </View>
                   </>

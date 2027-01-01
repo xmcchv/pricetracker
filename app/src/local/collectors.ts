@@ -5,7 +5,7 @@
  * 原则：只返回真实公开报价或手动记录，绝不生成演示/模型估算数据。
  */
 
-import type { CandlePoint, GoldIntradayPoint, GoldIntradayResponse } from '../types';
+import type { CandlePoint, GoldIntradayPoint, GoldIntradayResponse, GoldQuote } from '../types';
 
 export type FetchImpl = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -301,6 +301,80 @@ function extractJsonPayload(text: string): any {
   return JSON.parse(text.slice(first, last + 1));
 }
 
+/** 带指数退避重试的文本请求（行情接口偶发限流/超时） */
+async function httpGetTextWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 15000,
+  attempts = 3
+): Promise<string> {
+  let lastErr: any = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await httpGetText(url, headers, timeoutMs);
+    } catch (e) {
+      lastErr = e;
+      if (i < attempts - 1) await sleep(350 * Math.pow(2, i));
+    }
+  }
+  throw lastErr || new Error('网络请求失败');
+}
+
+function parseGoldQuoteJson(quoteText: string, code: string): GoldQuote | null {
+  try {
+    const qj = extractJsonPayload(quoteText);
+    const q = qj?.[code];
+    if (!q) return null;
+    const price = Number(q.q6 ?? q.q63);
+    const prevClose = Number(q.q2 ?? q.q64);
+    const open = Number(q.q1);
+    const high = Number(q.q3);
+    const low = Number(q.q4);
+    if (!(price > 0) || !(prevClose > 0)) return null;
+    const change = price - prevClose;
+    return {
+      price: Math.round(price * 100) / 100,
+      open: open > 0 ? Math.round(open * 100) / 100 : Math.round(price * 100) / 100,
+      high: high > 0 ? Math.round(high * 100) / 100 : Math.round(price * 100) / 100,
+      low: low > 0 ? Math.round(low * 100) / 100 : Math.round(price * 100) / 100,
+      prevClose: Math.round(prevClose * 100) / 100,
+      change: Math.round(change * 100) / 100,
+      changePct: Math.round((change / prevClose) * 100 * 100) / 100,
+      volume: Number(q.q60) > 0 ? Number(q.q60) : 0,
+      time: Number(q.time) > 0 ? Number(q.time) : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 单个实时报价（轻量，仅一次请求），用于 30 分钟自动刷新落库 */
+export async function fetchGoldRealtimeQuote(ref: string): Promise<GoldQuote | null> {
+  const code = GOLD_SPOT_QUOTE_CODES[ref];
+  if (!code) return null;
+  const text = await httpGetTextWithRetry(
+    `https://api.jijinhao.com/quoteCenter/realTime.htm?codes=${code}`,
+    GOLD_QUOTE_HEADERS,
+    12000,
+    3
+  );
+  return parseGoldQuoteJson(text, code);
+}
+
+/** 上海黄金交易所现货交易时段判断（北京时间，含夜盘；用于动态调整分时刷新频率） */
+export function isGoldMarketOpen(ts: number = Date.now()): boolean {
+  const bj = new Date(ts + 8 * 3600 * 1000);
+  const day = bj.getUTCDay(); // 0=周日 ... 6=周六
+  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  // 日盘：周一至周五 09:00-11:30、13:30-15:30
+  const daySession =
+    day >= 1 && day <= 5 && ((mins >= 9 * 60 && mins <= 11 * 60 + 30) || (mins >= 13 * 60 + 30 && mins <= 15 * 60 + 30));
+  // 夜盘：周一至周五 20:00-24:00，以及周二至周六 00:00-02:30
+  const nightEvening = day >= 1 && day <= 5 && mins >= 20 * 60;
+  const nightEarly = day >= 2 && day <= 6 && mins <= 2 * 60 + 30;
+  return daySession || nightEvening || nightEarly;
+}
+
 /**
  * 当日分时实时行情（金投网/同花顺公开接口，含夜盘）：
  * - todayMin.htm 返回当日整个交易时段每分钟价格/均价/成交量（未发生时段为 -1，已过滤）
@@ -310,19 +384,29 @@ export async function fetchGoldIntraday(ref: string): Promise<GoldIntradayRespon
   const code = GOLD_SPOT_QUOTE_CODES[ref];
   if (!code) throw new Error(`暂不支持该金价品种的分时行情：${ref}`);
   const [minText, quoteText] = await Promise.all([
-    httpGetText(`https://api.jijinhao.com/sQuoteCenter/todayMin.htm?code=${code}`, GOLD_QUOTE_HEADERS, 15000),
-    httpGetText(`https://api.jijinhao.com/quoteCenter/realTime.htm?codes=${code}`, GOLD_QUOTE_HEADERS, 15000).catch(() => ''),
+    httpGetTextWithRetry(
+      `https://api.jijinhao.com/sQuoteCenter/todayMin.htm?code=${code}`,
+      GOLD_QUOTE_HEADERS,
+      15000,
+      3
+    ),
+    httpGetTextWithRetry(
+      `https://api.jijinhao.com/quoteCenter/realTime.htm?codes=${code}`,
+      GOLD_QUOTE_HEADERS,
+      12000,
+      2
+    ).catch(() => ''),
   ]);
 
   const minJson = extractJsonPayload(minText);
   const rawPts = Array.isArray(minJson?.data) ? minJson.data : [];
-  const points: GoldIntradayPoint[] = [];
+  const parsedPts: GoldIntradayPoint[] = [];
   for (const row of rawPts) {
     const price = Number(row?.price);
     const avg = Number(row?.avg_price);
     const tsMs = Number(row?.date);
     if (!(price > 0) || !Number.isFinite(tsMs) || tsMs <= 0) continue;
-    points.push({
+    parsedPts.push({
       ts: Math.floor(tsMs / 1000),
       time: String(row?.time || ''),
       price: Math.round(price * 100) / 100,
@@ -330,36 +414,21 @@ export async function fetchGoldIntraday(ref: string): Promise<GoldIntradayRespon
       volume: Number(row?.volume) > 0 ? Number(row.volume) : 0,
     });
   }
-  if (!points.length) throw new Error('当日分时行情暂未开盘或无数据');
+  // 休市/节假日时行情源会用昨收价填满整个交易时段模板且成交量全为 0，此类伪分时不展示
+  const hasTradedVolume = parsedPts.some((p) => p.volume > 0);
+  const points: GoldIntradayPoint[] = hasTradedVolume ? parsedPts : [];
 
   let quote: GoldIntradayResponse['quote'] = null;
   try {
-    const qj = extractJsonPayload(quoteText);
-    const q = qj?.[code];
-    if (q) {
-      const price = Number(q.q6 ?? q.q63);
-      const prevClose = Number(q.q2 ?? q.q64);
-      const open = Number(q.q1);
-      const high = Number(q.q3);
-      const low = Number(q.q4);
-      if (price > 0 && prevClose > 0) {
-        quote = {
-          price: Math.round(price * 100) / 100,
-          open: open > 0 ? Math.round(open * 100) / 100 : Math.round(price * 100) / 100,
-          high: high > 0 ? Math.round(high * 100) / 100 : Math.round(price * 100) / 100,
-          low: low > 0 ? Math.round(low * 100) / 100 : Math.round(price * 100) / 100,
-          prevClose: Math.round(prevClose * 100) / 100,
-          change: Math.round((Number(q.q70) || price - prevClose) * 100) / 100,
-          changePct: Math.round((Number(q.q80) || ((price - prevClose) / prevClose) * 100) * 100) / 100,
-          volume: Number(q.q60) > 0 ? Number(q.q60) : 0,
-          time: Number(q.time) > 0 ? Number(q.time) : Date.now(),
-        };
-      }
-    }
+    quote = parseGoldQuoteJson(quoteText, code);
   } catch {}
 
+  if (!points.length && !quote) {
+    throw new Error('当日分时行情暂未开盘或无数据');
+  }
+
   // 用最新实时价补一个点，让分时曲线末端与最新报价一致
-  if (quote && quote.time) {
+  if (quote && quote.time && points.length) {
     const last = points[points.length - 1];
     if (quote.time / 1000 > last.ts + 5) {
       const d = new Date(quote.time + 8 * 3600 * 1000);
@@ -388,10 +457,11 @@ export async function fetchGoldDailyCandles(ref: string): Promise<CandlePoint[]>
   if (!code) throw new Error(`暂不支持该金价品种的日K：${ref}`);
   const cached = goldCandleCache.get(code);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.data;
-  const text = await httpGetText(
+  const text = await httpGetTextWithRetry(
     `https://api.jijinhao.com/sQuoteCenter/kDataList.htm?code=${code}&pageSize=100`,
     GOLD_QUOTE_HEADERS,
-    25000
+    25000,
+    2
   );
   const j = extractJsonPayload(text);
   // data 可能分为多个周期分片，首片即完整日K序列（约 5000 个交易日）；其余分片为聚合/重叠数据，忽略
@@ -871,14 +941,15 @@ export async function fetchCngoldBankBarHistory(code: string): Promise<[string, 
   let totalPages = 1;
   for (let page = 1; page <= totalPages && page <= 12; page++) {
     const url = `https://api.jijinhao.com/history/quote.htm?code=${encodeURIComponent(code)}&pageSize=500&currentPage=${page}`;
-    const text = await httpGetText(
+    const text = await httpGetTextWithRetry(
       url,
       {
         'User-Agent': MOBILE_UA,
         Referer: 'https://m.cngold.org/datacenter/futures/gjs/gjsjt.html',
         Accept: 'application/json',
       },
-      20000
+      20000,
+      2
     );
     let parsed: any;
     try {

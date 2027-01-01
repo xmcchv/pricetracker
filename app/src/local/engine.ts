@@ -7,6 +7,7 @@ import {
   fetchCngoldBankBarHistory,
   fetchGoldDailyCandles,
   fetchGoldIntraday,
+  fetchGoldRealtimeQuote,
   fetchJdPrice,
   fetchJinjiaHistory,
   fetchSgeOfficialCloses,
@@ -523,13 +524,41 @@ async function doRefreshItem(itemId: number): Promise<any> {
       };
     }
     if (st === 'gold_spot') {
-      const spot = await fetchSinaGold();
       const ref = item.source_ref || 'au9999';
-      if (!(ref in spot)) throw new Error(`不支持的金价品种: ${ref}`);
       const label =
         ref === 'au9999' ? '上海金交所 Au99.99' : ref === 'autd' ? '上海金交所 黄金T+D' : '伦敦现货黄金折算';
-      const price = spot[ref];
-      addPoint(itemId, price, undefined, 'real', `实时行情：${label}（新浪行情）`);
+      let price: number | null = null;
+      let note = '';
+      // 优先使用与分时卡片一致的金投网/同花顺实时报价，失败再回退新浪行情
+      try {
+        const q = await fetchGoldRealtimeQuote(ref);
+        if (q && q.price > 0) {
+          price = q.price;
+          note = `实时行情：${label}（金投网/同花顺，昨收 ${q.prevClose}）`;
+        }
+      } catch {}
+      if (price == null) {
+        const spot = await fetchSinaGold();
+        if (!(ref in spot)) throw new Error(`不支持的金价品种: ${ref}`);
+        price = spot[ref];
+        note = `实时行情：${label}（新浪行情）`;
+      }
+      const now = nowSec();
+      const latest = latestPoint(itemId);
+      const sameMinute = !!latest && Math.floor(latest.ts / 60) === Math.floor(now / 60);
+      const samePriceToday =
+        !!latest && latest.source === 'real' && latest.price === r2(price) && localDayStr(latest.ts) === localDayStr(now);
+      if (sameMinute || samePriceToday) {
+        await saveNow();
+        return {
+          item_id: itemId,
+          ok: true,
+          price: r2(price),
+          note: label,
+          toast: `当前价 ¥${r2(price)} 未变，未重复记录`,
+        };
+      }
+      addPoint(itemId, price, undefined, 'real', note);
       await saveNow();
       return { item_id: itemId, ok: true, price, note: label };
     }
@@ -663,6 +692,46 @@ function summaryOf(item: Item) {
   };
 }
 
+/** 仅回填 4 家银行投资金条长历史（老版本升级补拉 / 首次回填共用） */
+async function backfillBankBarsInternal(s: LocalState, pid: number) {
+  const results: any[] = [];
+  const errors: string[] = [];
+  // 优先金投网/同花顺长历史：建行/工行/中行约 2016 年至今、招行约 2025-06 至今；失败则回退 t-goldream 365 天
+  await poolMap(BANK_BAR_PRESETS, 2, async (preset) => {
+    try {
+      let it = s.items.find((i) => i.product_id === pid && i.role === 'bar' && i.params?.section === preset.section);
+      const params = { section: preset.section, brand: preset.short, source_label: preset.name, color: preset.color };
+      if (!it) {
+        it = createItemRaw({
+          name: preset.name,
+          category: 'gold_bar',
+          unit: '元/克',
+          source_type: 'gold_quote',
+          source_ref: preset.section,
+          params,
+          product_id: pid,
+          role: 'bar',
+        });
+      }
+      let bars: [string, number][] = [];
+      let sourceLabel = 't-goldream 汇总';
+      if (preset.cngoldCode) {
+        try {
+          bars = await fetchCngoldBankBarHistory(preset.cngoldCode);
+          sourceLabel = '金投网/同花顺国内实物黄金行情';
+        } catch {}
+      }
+      if (!bars.length) bars = await fetchTgdBars(preset.section, 365);
+      replaceNonManualDailyPoints(it.id, bars, `${preset.name} {date} 公开挂牌价（${sourceLabel}）`);
+      results.push(summaryOf(getItemOrThrow(it.id)));
+      await saveNow();
+    } catch (e: any) {
+      errors.push(`${preset.name}: ${e?.message || e}`);
+    }
+  });
+  return { results, errors };
+}
+
 async function backfillRealGoldInternal() {
   const s = mustState();
   let prod = s.products.find((p) => p.kind === 'gold');
@@ -704,41 +773,11 @@ async function backfillRealGoldInternal() {
     }
   });
 
-  // 2. 银行金条 4 个（优先金投网/同花顺长历史：建行/工行/中行约 2016 年至今、招行约 2025-06 至今；失败则回退 t-goldream 365 天）
-  let bankBarFailed = false;
-  await poolMap(BANK_BAR_PRESETS, 2, async (preset) => {
-    try {
-      let it = s.items.find((i) => i.product_id === pid && i.role === 'bar' && i.params?.section === preset.section);
-      const params = { section: preset.section, brand: preset.short, source_label: preset.name, color: preset.color };
-      if (!it) {
-        it = createItemRaw({
-          name: preset.name,
-          category: 'gold_bar',
-          unit: '元/克',
-          source_type: 'gold_quote',
-          source_ref: preset.section,
-          params,
-          product_id: pid,
-          role: 'bar',
-        });
-      }
-      let bars: [string, number][] = [];
-      let sourceLabel = 't-goldream 汇总';
-      if (preset.cngoldCode) {
-        try {
-          bars = await fetchCngoldBankBarHistory(preset.cngoldCode);
-          sourceLabel = '金投网/同花顺国内实物黄金行情';
-        } catch {}
-      }
-      if (!bars.length) bars = await fetchTgdBars(preset.section, 365);
-      replaceNonManualDailyPoints(it.id, bars, `${preset.name} {date} 公开挂牌价（${sourceLabel}）`);
-      results.push(summaryOf(getItemOrThrow(it.id)));
-      await saveNow();
-    } catch (e: any) {
-      bankBarFailed = true;
-      errors.push(`${preset.name}: ${e?.message || e}`);
-    }
-  });
+  // 2. 银行金条 4 个（长历史回填）
+  const bankRes = await backfillBankBarsInternal(s, pid);
+  results.push(...bankRes.results);
+  errors.push(...bankRes.errors);
+  const bankBarFailed = bankRes.errors.length > 0;
 
   // 3. 首饰金 4 品牌（t-goldream 365 天 + 金价网含今日最新挂牌）
   await poolMap(JEWELRY_BRAND_PRESETS, 2, async (preset) => {
@@ -796,6 +835,29 @@ function runBackfillSingleFlight() {
     backfillPromise = null;
   });
   return backfillPromise;
+}
+
+let bankBackfillPromise: Promise<{ ok: boolean; items: any[]; errors: string[] }> | null = null;
+
+async function backfillBankBarsOnlyInternal() {
+  const s = mustState();
+  const prod = s.products.find((p) => p.kind === 'gold');
+  if (!prod) return { ok: true, items: [], errors: [] };
+  const { results, errors } = await backfillBankBarsInternal(s, prod.id);
+  if (!errors.length) s.meta.barHistoryV2Done = true;
+  markDirty();
+  await saveNow();
+  notifyChanged();
+  return { ok: errors.length === 0, items: results, errors };
+}
+
+/** 老版本升级专用的单飞任务：只补银行金条长历史，不重跑上金所/首饰金 */
+function runBankBackfillOnly() {
+  if (bankBackfillPromise) return bankBackfillPromise;
+  bankBackfillPromise = backfillBankBarsOnlyInternal().finally(() => {
+    bankBackfillPromise = null;
+  });
+  return bankBackfillPromise;
 }
 
 // ======================== 初始化与后台自动刷新 ========================
@@ -923,6 +985,9 @@ export function initLocalEngine(): Promise<LocalState> {
           doRefreshAll().catch(() => {});
         }
       }, 60 * 1000);
+      // Node 测试环境下允许进程正常退出
+      const t: any = autoRefreshTimer;
+      if (t && typeof t.unref === 'function') t.unref();
     }
     const last = state!.meta.lastAutoRefresh || 0;
     if (Date.now() - last > INTERVAL_MIN * 60 * 1000 && state!.meta.firstBackfillDone) {
@@ -934,9 +999,9 @@ export function initLocalEngine(): Promise<LocalState> {
         runBackfillSingleFlight().catch(() => {});
       }, 300);
     } else if (!state!.meta.barHistoryV2Done) {
-      // 老版本升级：后台自动补拉银行金条更长的历史日报价（不阻塞首页）
+      // 老版本升级：只后台补拉银行金条更长历史日报价，不重跑上金所/首饰金（不阻塞首页）
       setTimeout(() => {
-        runBackfillSingleFlight().catch(() => {});
+        runBankBackfillOnly().catch(() => {});
       }, 1200);
     }
     return mustState();
@@ -976,13 +1041,11 @@ export const localApi = {
       const summaries = summarizeItems(s.items.filter((i) => i.product_id === p.id), rangeDays);
       const defRole = defaultRoleFor(p.kind, summaries);
       const primaryList = summaries.filter((s2) => (s2.item.role || 'default') === defRole);
-      // 非黄金商品展示该角色下当前最低价（多链接比价时首页直接看到最低到手价）
+      // 展示该角色下当前最低价（多链接比价时首页直接看到最低到手价；黄金默认角色为基础金价）
       const priced = primaryList
         .filter((s2) => s2.latest?.price != null)
         .sort((a, b) => (a.latest!.price as number) - (b.latest!.price as number));
-      const primary = p.kind === 'gold'
-        ? summaries.find((s2) => s2.item.role === 'bar') || primaryList[0] || null
-        : priced[0] || primaryList[0] || null;
+      const primary = priced[0] || primaryList[0] || null;
       const roles: Record<string, any> = {};
       for (const r of ['new', 'used', 'bar', 'jewelry', 'base', 'default']) {
         const b = roleBrief(summaries, r);
@@ -1066,6 +1129,7 @@ export const localApi = {
   history: async (id: number, days = 0) => {
     await initLocalEngine();
     const item = getItemOrThrow(id);
+    const allPts = getPoints(id);
     const pts = getPoints(id, days > 0 ? days : undefined);
     const series = downsample(pts, 240).map((p) => ({
       id: p.id,
@@ -1087,7 +1151,19 @@ export const localApi = {
       const spot = au ? latestPoint(au.id) : null;
       if (spot && latest) premium_ratio = r2((latest.price / spot.price - 1) * 100);
     }
-    return { item, stats: st, premium_ratio, series, recent, candles: buildDailyCandles(pts) };
+    return {
+      item,
+      stats: st,
+      premium_ratio,
+      series,
+      recent,
+      candles: buildDailyCandles(pts),
+      coverage: {
+        first_ts: allPts.length ? allPts[0].ts : 0,
+        last_ts: allPts.length ? allPts[allPts.length - 1].ts : 0,
+        count: allPts.length,
+      },
+    };
   },
 
   createItem: async (body: Record<string, any>) => {
@@ -1244,6 +1320,25 @@ export const localApi = {
     const item = getItemOrThrow(id);
     if (item.source_type !== 'gold_spot') throw new Error('仅基础金价品种支持真实日K线');
     return { candles: await fetchGoldDailyCandles(item.source_ref || 'au9999') };
+  },
+
+  storageStats: async () => {
+    await initLocalEngine();
+    const s = mustState();
+    let totalPoints = 0;
+    const items = s.items.map((it) => {
+      const pts = s.points[String(it.id)] || [];
+      totalPoints += pts.length;
+      const bytes = JSON.stringify(pts).length;
+      return { id: it.id, name: it.name, count: pts.length, bytes };
+    });
+    const headerBytes = serializeHeader(s).length;
+    return {
+      total_points: totalPoints,
+      total_bytes: headerBytes + items.reduce((sum, x) => sum + x.bytes, 0),
+      header_bytes: headerBytes,
+      items,
+    };
   },
 };
 

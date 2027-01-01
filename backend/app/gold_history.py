@@ -8,6 +8,7 @@ from .collectors.gold import fetch_sina_gold
 from .collectors.gold_real import (
     BANK_BAR_PRESETS,
     JEWELRY_BRAND_PRESETS,
+    fetch_cngold_bank_bar_history,
     fetch_jinjia_history,
     fetch_sge_official_closes,
     fetch_tgd_bars,
@@ -69,6 +70,64 @@ async def _backfill_spot_item(item: dict[str, Any], inst_id: str, sina_key: str,
     return _summary_for(db.get_item(item["id"]))
 
 
+async def _backfill_bank_bars_for_product(pid: int) -> tuple[list[dict[str, Any]], list[str]]:
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    bar_items_existing = [it for it in db.list_items() if it.get("product_id") == pid and it.get("role") == "bar"]
+    used_bar_ids: set[int] = set()
+    for idx, preset in enumerate(BANK_BAR_PRESETS):
+        target = next((it for it in bar_items_existing if (it.get("params") or {}).get("section") == preset["section"]), None)
+        if not target and idx < len(bar_items_existing):
+            target = bar_items_existing[idx]
+        params = _clean_params(
+            {} if target is None else target.get("params"),
+            {"section": preset["section"], "brand": preset["short"], "source_label": preset["name"], "color": preset["color"]},
+        )
+        if target:
+            target = db.update_item(target["id"], {
+                "name": preset["name"], "category": "gold_bar", "unit": "元/克",
+                "source_type": "gold_quote", "source_ref": preset["section"],
+                "params": params, "product_id": pid, "role": "bar",
+            })
+        else:
+            target = db.create_item({
+                "name": preset["name"], "category": "gold_bar", "unit": "元/克",
+                "source_type": "gold_quote", "source_ref": preset["section"],
+                "params": params, "product_id": pid, "role": "bar",
+            })
+        used_bar_ids.add(target["id"])
+        try:
+            bars: list[tuple[str, float]] = []
+            source_label = "t-goldream 汇总"
+            if preset.get("cngoldCode"):
+                try:
+                    bars = await fetch_cngold_bank_bar_history(preset["cngoldCode"])
+                    source_label = "金投网/同花顺国内实物黄金行情"
+                except Exception:
+                    bars = []
+            if not bars:
+                bars = await fetch_tgd_bars(preset["section"], rng=365)
+            db.replace_non_manual_daily_points(
+                target["id"], bars, note_tpl=f"{preset['name']} {{date}} 公开挂牌价（{source_label}）"
+            )
+            results.append(_summary_for(db.get_item(target["id"])))
+        except Exception as e:
+            errors.append(f"{preset['name']}: {e}")
+    for it in bar_items_existing:
+        if it["id"] not in used_bar_ids and it["source_type"] == "gold_model":
+            db.delete_item(it["id"])
+    return results, errors
+
+
+async def backfill_bank_bars_only() -> dict[str, Any]:
+    """只补银行投资金条长历史，不重跑上金所/首饰金。"""
+    gold_prods = [p for p in db.list_products() if p["kind"] == "gold"]
+    if not gold_prods:
+        return {"ok": True, "items": [], "errors": []}
+    results, errors = await _backfill_bank_bars_for_product(gold_prods[0]["id"])
+    return {"ok": not errors, "items": results, "errors": errors}
+
+
 async def backfill_real_gold() -> dict[str, Any]:
     """回填基础金价（上金所官方收盘）、银行金条（365天挂牌）、首饰金（365天+今日挂牌）。"""
     gold_prods = [p for p in db.list_products() if p["kind"] == "gold"]
@@ -100,44 +159,10 @@ async def backfill_real_gold() -> dict[str, Any]:
     except Exception as e:
         errors.append(f"Au(T+D): {e}")
 
-    # 2. 投资金条：4 个真实银行金条挂牌序列（替换原有模型估算金条）
-    bar_items_existing = [it for it in db.list_items() if it.get("product_id") == pid and it.get("role") == "bar"]
-    used_bar_ids: set[int] = set()
-    for idx, preset in enumerate(BANK_BAR_PRESETS):
-        # 优先复用带相同 section 的，其次复用旧金条坑位（第 1 个坑位是 id=2）
-        target = next((it for it in bar_items_existing if (it.get("params") or {}).get("section") == preset["section"]), None)
-        if not target and idx < len(bar_items_existing):
-            target = bar_items_existing[idx]
-        params = _clean_params(
-            {} if target is None else target.get("params"),
-            {"section": preset["section"], "brand": preset["short"], "source_label": preset["name"], "color": preset["color"]},
-        )
-        if target:
-            target = db.update_item(target["id"], {
-                "name": preset["name"], "category": "gold_bar", "unit": "元/克",
-                "source_type": "gold_quote", "source_ref": preset["section"],
-                "params": params, "product_id": pid, "role": "bar",
-            })
-        else:
-            target = db.create_item({
-                "name": preset["name"], "category": "gold_bar", "unit": "元/克",
-                "source_type": "gold_quote", "source_ref": preset["section"],
-                "params": params, "product_id": pid, "role": "bar",
-            })
-        used_bar_ids.add(target["id"])
-        try:
-            bars = await fetch_tgd_bars(preset["section"], rng=365)
-            db.replace_non_manual_daily_points(
-                target["id"], bars, note_tpl=f"{preset['name']} {{date}} 公开挂牌价（t-goldream 汇总）"
-            )
-            results.append(_summary_for(db.get_item(target["id"])))
-        except Exception as e:
-            errors.append(f"{preset['name']}: {e}")
-
-    # 清理该商品下多余且不在真实金条列表里的旧模型估算 bar 项（若有）
-    for it in bar_items_existing:
-        if it["id"] not in used_bar_ids and it["source_type"] == "gold_model":
-            db.delete_item(it["id"])
+    # 2. 投资金条：4 个真实银行金条长历史（优先金投网/同花顺，失败回退 t-goldream 365 天）
+    bar_results, bar_errors = await _backfill_bank_bars_for_product(pid)
+    results.extend(bar_results)
+    errors.extend(bar_errors)
 
     # 3. 首饰金：4 个品牌真实挂牌序列（t-goldream 365 天 + 金价网最近100条含今日）
     jew_existing = [it for it in db.list_items() if it.get("product_id") == pid and it.get("role") == "jewelry"]

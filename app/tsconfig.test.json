@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "es2020",
+    "module": "node16",
+    "moduleResolution": "node16",
+    "outDir": "tests_dist",
+    "rootDir": "src",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "noEmit": false,
+    "lib": ["es2020", "dom"]
+  },
+  "include": ["src/types.ts", "src/local/collectors.ts", "src/local/engine.ts"]
+}

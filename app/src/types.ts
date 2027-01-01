@@ -59,6 +59,8 @@ export interface HistoryResponse {
   recent: PricePoint[];
   /** 未降采样的日K（本地引擎提供；后端兼容可选） */
   candles?: CandlePoint[];
+  /** 全量数据覆盖区间（不受当前所选周期影响） */
+  coverage?: { first_ts: number; last_ts: number; count: number };
 }
 
 export interface CompareSeries {

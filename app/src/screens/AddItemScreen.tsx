@@ -93,6 +93,7 @@ export default function AddItemScreen({ editId, addTo }: Props) {
   const [editIsLink, setEditIsLink] = useState(false);
   const [editLinkShop, setEditLinkShop] = useState('');
   const [editLinkUrl, setEditLinkUrl] = useState('');
+  const [editAdjust, setEditAdjust] = useState('');
 
   // 编辑模式初始化
   useEffect(() => {
@@ -117,6 +118,7 @@ export default function AddItemScreen({ editId, addTo }: Props) {
         setEditIsLink(Boolean(it.params?.platform || it.params?.shop || it.params?.url));
         setEditLinkShop(it.params?.shop || '');
         setEditLinkUrl(it.params?.url || '');
+        setEditAdjust(it.params?.adjust != null ? String(it.params.adjust) : '');
         setTaobaoMeta(
           it.source_type === 'taobao'
             ? {
@@ -287,6 +289,8 @@ export default function AddItemScreen({ editId, addTo }: Props) {
         if (editIsLink) {
           params.shop = shop || undefined;
           params.url = linkUrl || undefined;
+          const adj = parseFloat(editAdjust);
+          params.adjust = Number.isFinite(adj) && adj !== 0 ? Math.round(adj * 100) / 100 : undefined;
         }
         if (sourceType === 'manual') {
           const ip = parseFloat(initialPrice);
@@ -846,6 +850,15 @@ export default function AddItemScreen({ editId, addTo }: Props) {
                       onChangeText={setEditLinkUrl}
                       autoCapitalize="none"
                       placeholder="https://..."
+                      style={styles.input}
+                    />
+                  </Field>
+                  <Field label="运费 / 券后调整（元，可选）">
+                    <TextInput
+                      value={editAdjust}
+                      onChangeText={setEditAdjust}
+                      keyboardType="numeric"
+                      placeholder="如 +8 表示加运费，-20 表示券后优惠 20 元"
                       style={styles.input}
                     />
                   </Field>

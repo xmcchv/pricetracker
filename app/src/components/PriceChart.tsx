@@ -25,6 +25,8 @@ interface Props {
   chartMode?: 'line' | 'kline';
   /** 真实日K OHLC（如基础金价）；不传时按series每日点推算 */
   candles?: CandlePoint[];
+  /** 可选成交量柱（分时图底部） */
+  volumes?: { ts: number; value: number }[];
 }
 
 function localDayKey(ts: number): string {
@@ -127,6 +129,7 @@ export default function PriceChart({
   decimals,
   chartMode = 'line',
   candles,
+  volumes,
 }: Props) {
   const [width, setWidth] = useState(340);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -494,6 +497,30 @@ export default function PriceChart({
               </SvgText>
             </G>
           )}
+
+          {/* 成交量柱（分时图底部，仅折线模式） */}
+          {!isKline && volumes && volumes.length > 0 && (() => {
+            let maxVol = 0;
+            for (const v of volumes) if (v.value > maxVol) maxVol = v.value;
+            if (!(maxVol > 0)) return null;
+            const volH = plotH * 0.16;
+            const barW = Math.max(1, Math.min(6, (plotW / Math.max(1, volumes.length)) * 0.55));
+            return volumes.map((v, i) => {
+              if (!(v.value > 0)) return null;
+              const h = Math.max(0.8, (v.value / maxVol) * volH);
+              return (
+                <Rect
+                  key={`vol-${i}`}
+                  x={xOf(v.ts) - barW / 2}
+                  y={padTop + plotH - h}
+                  width={barW}
+                  height={h}
+                  fill="#94A3B8"
+                  opacity={0.35}
+                />
+              );
+            });
+          })()}
 
           {/* 折线模式 */}
           {!isKline && (
